@@ -1,0 +1,88 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: test / Go ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TLSPSK_REQUIRE_INTEROP: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: minimum
+            go-version-file: go.mod
+          - name: stable
+            go-version: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go-version }}
+          go-version-file: ${{ matrix.go-version-file }}
+          cache: false
+      - name: Install TLS peers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends openssl gnutls-bin
+          openssl version
+          gnutls-cli --version
+          gnutls-serv --version
+      - name: Build without cgo
+        run: CGO_ENABLED=0 go build ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Race and interoperability tests
+        run: go test -race -count=1 ./...
+      - name: Fuzz protocol boundaries
+        if: matrix.name == 'stable'
+        run: |
+          for target in FuzzServerHandshake FuzzClientHandshake FuzzRecordDecode FuzzParseClientHello FuzzParseServerHello; do
+            go test -run='^$' -fuzz="^${target}$" -fuzztime=5s -parallel=2 .
+          done
+
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          cache: false
+      - name: Check formatting and module
+        run: |
+          test -z "$(gofmt -l .)"
+          go mod tidy -diff
+          test "$(go list -m all)" = "$(go list -m)"
+      - name: Vet 32-bit target
+        run: GOARCH=386 go vet ./...
+      - uses: dominikh/staticcheck-action@9716614d4101e79b4340dd97b10e54d68234e431 # v1.4.1
+        with:
+          version: v0.8.2
+          install-go: false
+          use-cache: false
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.15.0
+          skip-cache: true
+          args: ./...

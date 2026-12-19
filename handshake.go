@@ -1,0 +1,284 @@
+package tlspsk
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"errors"
+	"io"
+	"slices"
+	"unicode/utf8"
+)
+
+// TLS 1.2 handshake types and order, RFC 4279 §2 and historical
+// RFC 5246 §7.4 (see also Appendix A.4, verified Erratum 3122).
+// No Certificate, CertificateRequest or ticket messages are permitted.
+const (
+	typeClientHello       byte = 1
+	typeServerHello       byte = 2
+	typeServerKeyExchange byte = 12
+	typeServerHelloDone   byte = 14
+	typeClientKeyExchange byte = 16
+	typeFinished          byte = 20
+)
+
+type handshaker struct {
+	c          *Conn
+	transcript []byte
+	buffered   []byte
+	ch         clientHello
+	sh         serverHello
+	identity   []byte
+	index      int
+}
+
+func (c *Conn) handshake(ctx context.Context) (ConnectionState, error) {
+	h := handshaker{c: c}
+	var err error
+	if c.server {
+		err = h.runServer(ctx)
+	} else {
+		err = h.runClient()
+	}
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			err = io.ErrUnexpectedEOF
+		}
+		return ConnectionState{}, err
+	}
+	return ConnectionState{
+		Identity: slices.Clone(h.identity), KeyIndex: h.index, Version: VersionTLS12,
+		CipherSuite: h.sh.suite, MaxFragmentLength: h.sh.ext.mfl,
+		RecordSizeLimit: c.out.rsl, EncryptThenMAC: h.sh.ext.etm,
+		ExtendedMasterSecret: h.sh.ext.ems,
+	}, nil
+}
+
+func handshakeMessage(typ byte, p []byte) []byte {
+	n := len(p)
+	return append([]byte{typ, byte(n >> 16), byte(n >> 8), byte(n)}, p...)
+}
+
+func (h *handshaker) send(typ byte, body []byte) error {
+	msg := handshakeMessage(typ, body)
+	if len(msg) > maxHandshake {
+		return internalError
+	}
+	h.transcript = append(h.transcript, msg...)
+	_, err := h.c.writeFragments(recordHandshake, msg)
+	return err
+}
+
+// Headers may themselves span records. Preserve coalesced messages but
+// never carry unconsumed handshake bytes over a flight or cipher change.
+func (h *handshaker) fill(n int) error {
+	limit := maxHandshake
+	if h.c.in.keys != nil {
+		// The only protected handshake message is Finished.
+		limit = finishedSize
+	}
+	for len(h.buffered) < n {
+		typ, p, err := h.c.readRecord(limit)
+		if err != nil {
+			return err
+		}
+		if typ != recordHandshake || (h.c.in.keys != nil && len(p) > finishedSize-len(h.buffered)) {
+			clear(p)
+			return unexpectedMessage
+		}
+		h.buffered = append(h.buffered, p...)
+		clear(p)
+	}
+	return nil
+}
+
+func (h *handshaker) next(want ...byte) (byte, []byte, error) {
+	if err := h.fill(4); err != nil {
+		return 0, nil, err
+	}
+	typ := h.buffered[0]
+	if !slices.Contains(want, typ) {
+		return 0, nil, unexpectedMessage
+	}
+	n := int(h.buffered[1])<<16 | int(h.buffered[2])<<8 | int(h.buffered[3])
+	if n > maxHandshake-4 {
+		return 0, nil, decodeError
+	}
+	if err := h.fill(n + 4); err != nil {
+		return 0, nil, err
+	}
+	msg := h.buffered[:n+4]
+	h.buffered = h.buffered[n+4:]
+	h.transcript = append(h.transcript, msg...)
+	return typ, msg[4:], nil
+}
+
+func (h *handshaker) readCCS() error {
+	if len(h.buffered) != 0 {
+		return unexpectedMessage
+	}
+	typ, p, err := h.c.readRecord(maxPlaintext)
+	if err != nil {
+		return err
+	}
+	if typ != recordCCS || len(p) != 1 || p[0] != 1 {
+		return unexpectedMessage
+	}
+	return nil
+}
+
+func (h *handshaker) sendFinished(key **traffic, msg []byte) error {
+	if err := h.c.writeRecord(recordCCS, []byte{1}); err != nil {
+		return err
+	}
+	h.c.out.keys = *key
+	*key = nil // Ownership moves to the connection.
+	return h.c.writeRecord(recordHandshake, msg)
+}
+
+// The header is public once its fragment is authenticated. Reject an
+// impossible prefix without blocking on the rest of the advertised body.
+func checkFinishedHeader(p []byte) error {
+	if len(p) > 0 && p[0] != typeFinished {
+		return unexpectedMessage
+	}
+	if (len(p) >= 2 && p[1] != 0) || (len(p) >= 3 && p[2] != 0) || (len(p) >= 4 && p[3] != finishedSize-4) {
+		return decodeError
+	}
+	if len(p) > finishedSize {
+		return unexpectedMessage
+	}
+	return nil
+}
+
+func (h *handshaker) runClient() error {
+	cfg := h.c.cfg
+	h.ch = cfg.offer()
+	rand.Read(h.ch.random[:])
+	if err := h.send(typeClientHello, h.ch.marshal()); err != nil {
+		return err
+	}
+	_, body, err := h.next(typeServerHello)
+	if err != nil {
+		return err
+	}
+	h.sh, err = parseServerHello(body)
+	if err != nil {
+		return err
+	}
+	if err = cfg.checkServer(h.ch, h.sh); err != nil {
+		return err
+	}
+	h.c.setLimits(h.ch, h.sh)
+	typ, body, err := h.next(typeServerKeyExchange, typeServerHelloDone)
+	if err != nil {
+		return err
+	}
+	if typ == typeServerKeyExchange {
+		r := cursor{data: body}
+		r.vec16() // The hint is opaque and ignored per RFC 4279 §5.2.
+		if !r.done() {
+			return decodeError
+		}
+		_, body, err = h.next(typeServerHelloDone)
+		if err != nil {
+			return err
+		}
+	}
+	if len(body) != 0 {
+		return decodeError
+	}
+	if len(h.buffered) != 0 {
+		return unexpectedMessage
+	}
+	h.identity = cfg.Identity
+	if err = h.send(typeClientKeyExchange, appendVector(nil, h.identity)); err != nil {
+		return err
+	}
+	k, err := derive(h.ch, h.sh, cfg.PSK, h.transcript)
+	if err != nil {
+		return internalError
+	}
+	defer k.erase()
+	if err = h.sendFinished(&k.client, k.clientFinished[:]); err != nil {
+		return err
+	}
+	if err = h.readCCS(); err != nil {
+		return err
+	}
+	h.c.in.keys = k.server
+	k.server = nil
+	h.buffered = make([]byte, 0, finishedSize)
+	defer func() {
+		clear(h.buffered)
+		h.buffered = nil
+	}()
+	for len(h.buffered) < finishedSize {
+		if err = h.fill(len(h.buffered) + 1); err != nil {
+			return err
+		}
+		if err = checkFinishedHeader(h.buffered); err != nil {
+			return err
+		}
+	}
+	if subtle.ConstantTimeCompare(h.buffered, k.serverFinished[:]) != 1 {
+		return decryptError
+	}
+	return nil
+}
+
+func (h *handshaker) runServer(ctx context.Context) error {
+	_, body, err := h.next(typeClientHello)
+	if err != nil {
+		return err
+	}
+	if len(h.buffered) != 0 {
+		return unexpectedMessage
+	}
+	h.ch, err = parseClientHello(body)
+	if err != nil {
+		return err
+	}
+	cfg := h.c.cfg
+	h.sh, err = cfg.negotiate(h.ch)
+	if err != nil {
+		return err
+	}
+	rand.Read(h.sh.random[:])
+	h.c.setLimits(h.ch, h.sh)
+	if err = h.send(typeServerHello, h.sh.marshal()); err != nil {
+		return err
+	}
+	if len(cfg.IdentityHint) > 0 {
+		if err = h.send(typeServerKeyExchange, appendVector(nil, cfg.IdentityHint)); err != nil {
+			return err
+		}
+	}
+	if err = h.send(typeServerHelloDone, nil); err != nil {
+		return err
+	}
+	_, body, err = h.next(typeClientKeyExchange)
+	if err != nil {
+		return err
+	}
+	r := cursor{data: body}
+	h.identity = r.vec16()
+	if !r.done() {
+		return decodeError
+	}
+	if !utf8.Valid(h.identity) {
+		return illegalParameter
+	} // RFC 4279 §5.1.
+	if len(h.buffered) != 0 {
+		return unexpectedMessage
+	}
+
+	result, lookupErr := cfg.LookupPSK(ctx, slices.Clone(h.identity))
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err = h.readCCS(); err != nil {
+		return err
+	}
+	return h.acceptFinished(result, lookupErr)
+}

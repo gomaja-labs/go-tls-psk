@@ -1,0 +1,12 @@
+# Binaries and test binaries
+*.exe
+*.dll
+*.so
+*.dylib
+*.test
+
+# Coverage and profiles
+*.out
+*.prof
+
+.DS_Store
