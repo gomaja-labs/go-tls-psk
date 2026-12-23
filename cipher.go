@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"hash"
 	"math"
+	"slices"
 )
 
 type traffic struct {
@@ -67,7 +68,8 @@ func (t *traffic) tag(typ byte, p []byte) []byte {
 	return h.Sum(nil)
 }
 
-func (t *traffic) seal(typ byte, p []byte) ([]byte, error) {
+// dst has room for wireLimit(len(p), true) bytes after the record header.
+func (t *traffic) sealInto(dst []byte, typ byte, p []byte) ([]byte, error) {
 	if t.suite.gcm() && t.seq >= gcmWriteLimit {
 		if t.seq != gcmWriteLimit || typ != recordAlert || len(p) != 2 || p[0] != 1 || p[1] != byte(closeNotify) {
 			return nil, internalError
@@ -76,7 +78,7 @@ func (t *traffic) seal(typ byte, p []byte) ([]byte, error) {
 	if t.seq == math.MaxUint64 {
 		return nil, internalError
 	}
-	var out []byte
+	out := dst[:0]
 	switch {
 	case t.suite.gcm():
 		// RFC 5288 §§3, 6.1 and verified Erratum 4694. Each sender has a
@@ -85,20 +87,19 @@ func (t *traffic) seal(typ byte, p []byte) ([]byte, error) {
 		copy(nonce[:], t.salt[:])
 		binary.BigEndian.PutUint64(nonce[4:], t.seq)
 		header := t.header(typ, len(p))
-		out = make([]byte, 8, 8+len(p)+t.aead.Overhead())
-		copy(out, nonce[4:])
+		out = append(out, nonce[4:]...)
 		out = t.aead.Seal(out, nonce[:], p, header[:])
 	case t.suite.cbc():
-		out = t.sealCBC(typ, p)
+		out = t.sealCBC(out, typ, p)
 	default:
-		out = append(append(make([]byte, 0, len(p)+t.suite.macLen), p...), t.tag(typ, p)...)
+		out = append(append(out, p...), t.tag(typ, p)...)
 	}
 	t.seq++
 	return out, nil
 }
 
-func (t *traffic) sealCBC(typ byte, p []byte) []byte {
-	out := make([]byte, aes.BlockSize, aes.BlockSize+len(p)+t.suite.macLen+aes.BlockSize)
+func (t *traffic) sealCBC(out []byte, typ byte, p []byte) []byte {
+	out = out[:aes.BlockSize]
 	rand.Read(out)
 	out = append(out, p...)
 	if !t.etm {
@@ -121,6 +122,11 @@ func (t *traffic) sealCBC(typ byte, p []byte) []byte {
 // open never writes to the input. During rotation the same wire image
 // is independently authenticated with both candidate keys.
 func (t *traffic) open(typ byte, wire []byte) ([]byte, error) {
+	p, err := t.openInto(nil, typ, wire)
+	return slices.Clip(p), err
+}
+
+func (t *traffic) openInto(dst []byte, typ byte, wire []byte) ([]byte, error) {
 	// Historical RFC 5246 §6.1. Never wrap the sequence number.
 	// The peer need not use our conservative GCM sender limit.
 	if t.seq == math.MaxUint64 {
@@ -138,24 +144,25 @@ func (t *traffic) open(typ byte, wire []byte) ([]byte, error) {
 		copy(nonce[:], t.salt[:])
 		copy(nonce[4:], wire[:8])
 		header := t.header(typ, n)
-		p, err = t.aead.Open(nil, nonce[:], wire[8:], header[:])
+		p, err = t.aead.Open(dst[:0], nonce[:], wire[8:], header[:])
 	case t.suite.cbc():
-		p, err = t.openCBC(typ, wire)
+		p, err = t.openCBC(dst, typ, wire)
 	default:
 		n := len(wire) - t.suite.macLen
 		if n < 0 || !hmac.Equal(t.tag(typ, wire[:n]), wire[n:]) {
 			return nil, badRecordMAC
 		}
-		p = append([]byte(nil), wire[:n]...)
+		p = append(dst[:0], wire[:n]...)
 	}
 	if err != nil {
+		clear(dst[:cap(dst)])
 		return nil, badRecordMAC
 	}
 	t.seq++
 	return p, nil
 }
 
-func (t *traffic) openCBC(typ byte, wire []byte) ([]byte, error) {
+func (t *traffic) openCBC(dst []byte, typ byte, wire []byte) ([]byte, error) {
 	if t.etm {
 		// RFC 7366 §3 requires authenticating before any CBC decryption.
 		n := len(wire) - t.suite.macLen
@@ -167,7 +174,8 @@ func (t *traffic) openCBC(typ byte, wire []byte) ([]byte, error) {
 	if len(wire) < 2*aes.BlockSize || len(wire)%aes.BlockSize != 0 {
 		return nil, badRecordMAC
 	}
-	data := make([]byte, len(wire)-aes.BlockSize)
+	size := len(wire) - aes.BlockSize
+	data := slices.Grow(dst[:0], size)[:size]
 	cipher.NewCBCDecrypter(t.block, wire[:aes.BlockSize]).CryptBlocks(data, wire[aes.BlockSize:])
 	var n, ok int
 	subtle.WithDataIndependentTiming(func() { n, ok = t.checkCBC(typ, data) })
@@ -176,7 +184,7 @@ func (t *traffic) openCBC(typ byte, wire []byte) ([]byte, error) {
 		return nil, badRecordMAC
 	}
 	clear(data[n:])
-	return data[:n:n], nil
+	return data[:n], nil
 }
 
 // checkCBC scans every possible TLS padding length, including 256. In

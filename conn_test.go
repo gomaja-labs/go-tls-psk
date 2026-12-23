@@ -213,26 +213,36 @@ func TestCloseNotifyAndKeyErasure(t *testing.T) {
 	if n, err := c.Read(nil); n != 0 || err != nil {
 		t.Fatalf("empty Read %d %v", n, err)
 	}
-	for _, pair := range [][2]*Conn{{s, c}, {c, s}} {
-		sender, receiver := pair[0], pair[1]
-		done := make(chan error, 1)
-		go func() { done <- sender.CloseWrite() }()
-		for range 2 {
-			if _, err := receiver.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
-				t.Fatalf("close_notify: %v", err)
-			}
+	// The initiator keeps reading after CloseWrite to receive the reply.
+	done := make(chan error, 1)
+	go func() {
+		if err := s.CloseWrite(); err != nil {
+			done <- err
+			return
 		}
-		if err := <-done; err != nil {
-			t.Fatal(err)
-		}
-		if err := sender.CloseWrite(); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := sender.Write(testID); !errors.Is(err, net.ErrClosed) {
-			t.Fatalf("write after close: %v", err)
-		}
+		_, err := s.Read(make([]byte, 1))
+		done <- err
+	}()
+	if _, err := c.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("close_notify: %v", err)
+	}
+	if err := <-done; !errors.Is(err, io.EOF) {
+		t.Fatalf("reciprocal close_notify: %v", err)
 	}
 	for _, conn := range []*Conn{c, s} {
+		if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Fatalf("second read: %v", err)
+		}
+		if _, err := conn.Write(testID); !errors.Is(err, net.ErrClosed) {
+			t.Fatalf("write after close: %v", err)
+		}
+		if err := conn.CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		if conn.in.keys != nil || conn.out.keys != nil {
+			t.Fatal("peer closure retained traffic keys")
+		}
+
 		if err := conn.Close(); err != nil {
 			t.Fatal(err)
 		}
@@ -599,11 +609,14 @@ func TestGCMWriteExhaustion(t *testing.T) {
 		done <- err
 	}()
 	data, err := io.ReadAll(c)
-	if err != nil || len(data) != maxPlaintext || c.in.keys.seq != 1<<24+1 {
+	if err != nil || len(data) != maxPlaintext || c.in.keys != nil {
 		t.Fatalf("read %d bytes, %v", len(data), err)
 	}
 	if err = <-done; !errors.Is(err, internalError) {
 		t.Fatalf("exhausted write: %v", err)
+	}
+	if s.out.keys.seq != 1<<24+1 {
+		t.Fatal("expected exactly one final alert beyond the GCM limit")
 	}
 	if err = s.Close(); err != nil {
 		t.Fatal(err)
@@ -654,7 +667,7 @@ func TestTerminalClose(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "handshake":
-				if err := c.Handshake(); !errors.Is(err, io.ErrUnexpectedEOF) {
+				if err := c.Handshake(); !errors.Is(err, os.ErrDeadlineExceeded) {
 					t.Fatal(err)
 				}
 			case "half-closed":
@@ -778,4 +791,259 @@ func TestEmptyLimitSurvivesTimeout(t *testing.T) {
 			t.Fatalf("after timeout: %v", err)
 		}
 	})
+}
+
+func TestLookupTransportDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		set  func(*Conn, time.Time) error
+	}{
+		{"both", (*Conn).SetDeadline},
+		{"read", (*Conn).SetReadDeadline},
+		{"write", (*Conn).SetWriteDeadline},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				started := make(chan context.Context, 1)
+				sc := &Config{LookupPSK: func(ctx context.Context, _ []byte) (PSKResult, error) {
+					started <- ctx
+					<-ctx.Done()
+					return PSKResult{}, ctx.Err()
+				}}
+				s, c := pipePair(t, sc, clientConfig(testKey))
+				set := func(d time.Time) {
+					if err := tc.set(s, d); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := s.SetDeadline(time.Now().Add(4 * time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				set(time.Now().Add(time.Second))
+				go func() { _ = c.Handshake() }()
+				done := make(chan error, 1)
+				go func() {
+					if tc.name == "write" {
+						_, err := s.Write(testID)
+						done <- err
+					} else {
+						_, err := s.Read(make([]byte, 1))
+						done <- err
+					}
+				}()
+				ctx := <-started
+				set(time.Now().Add(2 * time.Second))
+				time.Sleep(1500 * time.Millisecond)
+				set(time.Time{})
+				time.Sleep(time.Second)
+				if ctx.Err() != nil {
+					t.Fatal("stale deadline canceled lookup")
+				}
+				set(time.Now().Add(10 * time.Millisecond))
+				time.Sleep(11 * time.Millisecond)
+				synctest.Wait()
+				if !errors.Is(context.Cause(ctx), os.ErrDeadlineExceeded) {
+					_ = s.Close()
+					t.Fatalf("lookup cause: %v", context.Cause(ctx))
+				}
+				if err := <-done; !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatalf("implicit handshake: %v", err)
+				}
+			})
+		})
+	}
+}
+
+type failingWriter struct {
+	*scriptedConn
+	short int
+}
+
+func (w *failingWriter) Write(p []byte) (int, error) {
+	if w.out.Len() == 0 {
+		return w.out.Write(p)
+	}
+	n, _ := w.out.Write(p[:len(p)-w.short])
+	return n, io.ErrClosedPipe
+}
+
+func TestWriteCountOnTransportError(t *testing.T) {
+	for _, short := range []int{0, 1} {
+		raw := &failingWriter{script(nil), short}
+		c := Client(raw, nil)
+		c.state.Store(&ConnectionState{HandshakeComplete: true})
+		c.out = direction{keys: testTraffic(t, supported[0], false), rsl: 64}
+		want := 128
+		if short != 0 {
+			want = 64
+		}
+		if n, err := c.Write(make([]byte, 150)); n != want || !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("short by %d bytes: got %d, %v, want %d, closed pipe", short, n, err, want)
+		}
+		if n, err := c.Write(testID); n != 0 || !errors.Is(err, io.ErrClosedPipe) {
+			t.Fatalf("retry: %d %v", n, err)
+		}
+	}
+}
+
+func TestRecordBufferOwnership(t *testing.T) {
+	for _, s := range supported {
+		for _, etm := range []bool{false, true} {
+			if etm && !s.cbc() {
+				continue
+			}
+			testRecordBufferOwnership(t, s, etm)
+		}
+	}
+}
+
+func testRecordBufferOwnership(t *testing.T, s suite, etm bool) {
+	t.Helper()
+	sender := testTraffic(t, s, etm)
+	var stream []byte
+	for _, p := range [][]byte{testID, oldKey, testKey} {
+		wire, err := sender.seal(recordApplication, p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream = append(stream, frame(recordApplication, wire)...)
+	}
+	c := Client(script(stream), nil)
+	c.state.Store(&ConnectionState{HandshakeComplete: true})
+	c.in.keys = testTraffic(t, s, etm)
+	c.out.keys = testTraffic(t, s, etm)
+	_, owned, err := c.readRecord(maxPlaintext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := make([]byte, len(oldKey))
+	if _, err := io.ReadFull(c, first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Read(make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	input := bytes.Clone(testKey)
+	if _, err := c.Write(input); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(c.pending, testKey[1:]) {
+		t.Fatal("write disturbed pending plaintext")
+	}
+	in, out := c.in.scratch[:cap(c.in.scratch)], c.out.scratch[:cap(c.out.scratch)]
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if c.in.scratch != nil || c.out.scratch != nil || !bytes.Equal(in, make([]byte, len(in))) || !bytes.Equal(out, make([]byte, len(out))) {
+		t.Fatal("close retained record storage or data")
+	}
+	if !bytes.Equal(owned, testID) || !bytes.Equal(first, oldKey) || !bytes.Equal(input, testKey) {
+		t.Fatalf("caller-owned bytes changed for suite %04x EtM %t", s.id, etm)
+	}
+}
+
+func TestPostHandshakeHelloRequest(t *testing.T) {
+	s, c := handshakePair(t, serverConfig(testKey), clientConfig(testKey))
+	done := make(chan error, 1)
+	go func() { _, err := c.Read(make([]byte, 1)); done <- err }()
+	if err := s.writeRecord(recordHandshake, handshakeMessage(typeHelloRequest, nil)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Read(make([]byte, 1)); !errors.Is(err, unexpectedMessage) {
+		t.Fatalf("peer alert: %v", err)
+	}
+	if err := <-done; !errors.Is(err, unexpectedMessage) {
+		t.Fatalf("client: %v", err)
+	}
+}
+
+func TestLookupCancellationSource(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		transport time.Duration
+		want      error
+	}{
+		{"caller cause", 0, context.Canceled},
+		{"caller deadline", 2 * time.Second, context.DeadlineExceeded},
+		{"transport deadline", time.Second / 2, os.ErrDeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				deadline := start.Add(time.Second)
+				parent, stop := context.WithDeadline(t.Context(), deadline)
+				defer stop()
+				ctx, cancel := context.WithCancelCause(parent)
+				defer cancel(nil)
+				started := make(chan context.Context, 1)
+				sc := &Config{LookupPSK: func(lookup context.Context, _ []byte) (PSKResult, error) {
+					started <- lookup
+					<-lookup.Done()
+					return PSKResult{}, lookup.Err()
+				}}
+				s, c := pipePair(t, sc, clientConfig(testKey))
+				go func() { _ = c.Handshake() }()
+				done := make(chan error, 1)
+				go func() { done <- s.HandshakeContext(ctx) }()
+				lookup := <-started
+				if tc.transport == 0 {
+					cancel(os.ErrDeadlineExceeded)
+				} else if err := s.SetReadDeadline(start.Add(tc.transport)); err != nil {
+					t.Fatal(err)
+				}
+				if got, ok := lookup.Deadline(); !ok || !got.Equal(deadline) {
+					t.Fatalf("lookup deadline %v, want %v", got, deadline)
+				}
+				if err := <-done; !errors.Is(err, tc.want) || time.Since(start) != min(time.Second, tc.transport) {
+					t.Fatalf("handshake returned %v after %v, want %v", err, time.Since(start), tc.want)
+				}
+			})
+		})
+	}
+}
+
+type handshakeEOFWriter struct {
+	*scriptedConn
+	partialErr error
+	writes     int
+}
+
+func (w *handshakeEOFWriter) Write(p []byte) (int, error) {
+	w.writes++
+	if w.partialErr != nil {
+		return len(p) - 1, w.partialErr
+	}
+	return 0, io.EOF
+}
+
+func TestHandshakeWriteEOF(t *testing.T) {
+	for _, writeErr := range []error{io.EOF, &net.OpError{Op: "write", Err: io.EOF}} {
+		raw := &handshakeEOFWriter{scriptedConn: script(nil), partialErr: writeErr}
+		c := Client(raw, clientConfig(testKey))
+		if err := c.Handshake(); !errors.Is(err, io.ErrUnexpectedEOF) || raw.writes != 1 {
+			t.Fatalf("partial ClientHello (%v): %v, %d writes", writeErr, err, raw.writes)
+		}
+	}
+}
+
+func TestReadAllHandshakeWriteEOF(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wrap func(net.Conn, *Config) *Conn
+		cfg  *Config
+		in   []byte
+	}{
+		{"client", Client, clientConfig(testKey), nil},
+		{"server", Server, serverConfig(testKey), exchange(typeClientHello, bareClient())},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := &handshakeEOFWriter{scriptedConn: script(tc.in)}
+			c := tc.wrap(raw, tc.cfg)
+			p, err := io.ReadAll(c)
+			complete := c.ConnectionState().HandshakeComplete
+			if len(p) != 0 || !errors.Is(err, io.ErrUnexpectedEOF) || complete || raw.writes != 1 {
+				t.Fatalf("ReadAll: %d bytes, %v, complete %t, %d writes", len(p), err, complete, raw.writes)
+			}
+		})
+	}
 }

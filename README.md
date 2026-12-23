@@ -50,7 +50,7 @@ func Dial(ctx context.Context, addr string, id, key []byte) (*tlspsk.Conn, error
 
 Pass the server config to `tlspsk.Listen` or wrap an accepted connection with `tlspsk.Server`. Wrap an existing client stream with `tlspsk.Client`. The first read or write runs the handshake. Call `HandshakeContext` explicitly to bound unauthenticated work and inspect `ConnectionState()` before processing application data. Both dial helpers complete the handshake before returning.
 
-Use transport deadlines for application I/O. A canceled initiating handshake closes the transport. A canceled concurrent waiter leaves the initiating handshake running. Reads and writes may run concurrently. A read timeout preserves partial records. A failed write is terminal. `CloseWrite` sends `close_notify` and leaves reads available. After a peer close alert, call `Close` promptly to reply and release resources. `Close` waits for any in-progress handshake, so `LookupPSK` must honor cancellation. A transport EOF without a peer close alert returns `io.ErrUnexpectedEOF`.
+During the handshake, the earlier read or write deadline also cancels a pending `LookupPSK`. A canceled initiating handshake closes the transport. A canceled concurrent waiter leaves the initiating handshake running. Reads and writes may run concurrently. A read timeout preserves partial records. A failed write is terminal. `CloseWrite` sends `close_notify` and leaves reads available. Receiving `close_notify` stops application writes, triggers a bounded reply if needed, and releases connection resources. `Read` returns `io.EOF`. `Close` waits for any in-progress handshake, so `LookupPSK` must honor cancellation. A transport EOF without a peer close alert returns `io.ErrUnexpectedEOF`.
 
 ## Rotate a key without downtime
 
@@ -111,6 +111,7 @@ staticcheck ./...
 golangci-lint run ./...
 go mod tidy -diff
 
+go test -run='^$' -fuzz='^FuzzStatefulHandshake$' -fuzztime=10s -parallel=2 .
 for target in FuzzServerHandshake FuzzClientHandshake FuzzRecordDecode FuzzParseClientHello FuzzParseServerHello; do
     go test -run='^$' -fuzz="^${target}$" -fuzztime=5s .
 done

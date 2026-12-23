@@ -53,6 +53,7 @@ jobs:
       - name: Fuzz protocol boundaries
         if: matrix.name == 'stable'
         run: |
+          go test -run='^$' -fuzz='^FuzzStatefulHandshake$' -fuzztime=10s -parallel=2 .
           for target in FuzzServerHandshake FuzzClientHandshake FuzzRecordDecode FuzzParseClientHello FuzzParseServerHello; do
             go test -run='^$' -fuzz="^${target}$" -fuzztime=5s -parallel=2 .
           done

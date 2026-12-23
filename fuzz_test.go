@@ -101,6 +101,20 @@ func FuzzRecordDecode(f *testing.F) {
 			}
 			f.Add(byte(i), etm, frame(recordApplication, empty))
 			f.Add(byte(i), etm, frame(23, body))
+			sender := testTraffic(f, s, etm)
+			var stream []byte
+			for _, levelOrCode := range []byte{1, 100} {
+				part, err := sender.seal(recordAlert, []byte{levelOrCode})
+				if err != nil {
+					f.Fatal(err)
+				}
+				stream = append(stream, frame(recordAlert, part)...)
+			}
+			payload, err := sender.seal(recordApplication, testID)
+			if err != nil {
+				f.Fatal(err)
+			}
+			f.Add(byte(i), etm, append(stream, frame(recordApplication, payload)...))
 			body[len(body)-1] ^= 1
 			f.Add(byte(i), etm, frame(23, body))
 		}
@@ -112,7 +126,8 @@ func FuzzRecordDecode(f *testing.F) {
 		}
 		s := supported[int(i)%len(supported)]
 		k := testTraffic(t, s, etm && s.cbc())
-		c := Client(script(data), nil)
+		raw := script(data)
+		c := Client(raw, nil)
 		c.in.keys = k
 		typ, plain, err := c.readRecord(maxPlaintext)
 		if err != nil {
@@ -121,13 +136,22 @@ func FuzzRecordDecode(f *testing.F) {
 			}
 			return
 		}
-		if (len(plain) == 0 && typ != recordApplication) || len(plain) > maxPlaintext || k.seq != 1 {
+		if (len(plain) == 0 && typ != recordApplication) || len(plain) > maxPlaintext || k.seq == 0 {
 			t.Fatal("invalid decoded record")
 		}
-		original := bytes.Clone(data[5 : 5+int(data[3])*256+int(data[4])])
-		got, err := testTraffic(t, s, k.etm).open(typ, original)
-		if err != nil || !bytes.Equal(plain, got) {
-			t.Fatalf("inconsistent decode: %v", err)
+		// A successful read may have consumed preceding warning alerts.
+		check := testTraffic(t, s, k.etm)
+		var original, got []byte
+		consumed := len(data) - raw.Len() - c.reader.Buffered()
+		records(t, data[:consumed], func(rt byte, body []byte) {
+			original = body
+			got, err = check.open(rt, body)
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+		if check.seq != k.seq || !bytes.Equal(plain, got) {
+			t.Fatal("inconsistent decode")
 		}
 		if _, err = k.open(typ, original); !errors.Is(err, badRecordMAC) {
 			t.Fatal("record replay accepted")
@@ -178,4 +202,211 @@ func fuzzHandshake(t *testing.T, c *Conn) {
 		t.Fatal("failed handshake retained keys")
 	}
 	_ = c.Close()
+}
+
+// A flightPeer synthesizes each flight only after the endpoint has
+// emitted its own. Exhausted input always returns EOF instead of blocking.
+type flightPeer struct {
+	*scriptedConn
+	respond func([]byte) []byte
+}
+
+func (p *flightPeer) Read(b []byte) (int, error) {
+	if p.Len() == 0 && p.respond != nil && p.out.Len() != 0 {
+		flight := p.respond(p.out.Bytes())
+		p.out.Reset()
+		p.Reader.Reset(flight)
+	}
+	return p.Reader.Read(b)
+}
+
+// Keep the plaintext transcript separate from the protected records
+// following ChangeCipherSpec. The latter need the derived traffic keys.
+func splitFlight(t *testing.T, flight []byte) (messages []byte, protected [][]byte) {
+	t.Helper()
+	records(t, flight, func(typ byte, p []byte) {
+		switch {
+		case typ == recordCCS && protected == nil && bytes.Equal(p, []byte{1}):
+			protected = [][]byte{}
+		case typ != recordHandshake:
+			t.Fatalf("unexpected record %d in handshake flight", typ)
+		case protected == nil:
+			messages = append(messages, p...)
+		default:
+			protected = append(protected, p)
+		}
+	})
+	return messages, protected
+}
+
+func verifyPeerFinished(t *testing.T, rx *traffic, protected [][]byte, want []byte) {
+	t.Helper()
+	var got []byte
+	for _, wire := range protected {
+		p, err := rx.open(recordHandshake, wire)
+		if err != nil || len(p) == 0 {
+			t.Fatalf("invalid protected Finished fragment: %v", err)
+		}
+		got = append(got, p...)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("missing or incorrect outbound Finished")
+	}
+}
+
+func FuzzStatefulHandshake(f *testing.F) {
+	for i := range supported {
+		for _, server := range []bool{false, true} {
+			f.Add(server, byte(i), false, false, byte(16), byte(0), byte(5))
+			f.Add(server, byte(i), true, true, byte(1), byte(0), byte(7))
+		}
+	}
+	for mutation := byte(1); mutation <= 4; mutation++ {
+		f.Add(false, byte(0), false, false, byte(8), mutation, byte(10))
+	}
+	f.Fuzz(func(t *testing.T, server bool, index byte, legacyMAC, noEMS bool, fragment, mutation, offset byte) {
+		mutation %= 5
+		s := supported[int(index)%len(supported)]
+		sc, cc := serverConfig(oldKey, testKey), clientConfig(testKey)
+		sc.CipherSuites, cc.CipherSuites = []uint16{s.id}, []uint16{s.id}
+		sc.AllowNULL, cc.AllowNULL = s.keyLen == 0, s.keyLen == 0
+		peer := &flightPeer{scriptedConn: script(nil)}
+		var ch clientHello
+		var sh serverHello
+		var transcript []byte
+		if server {
+			ch = cc.offer()
+			ch.ext.etm = ch.ext.etm && !legacyMAC
+			ch.ext.ems = !noEMS
+			ch.random[0] = offset
+			transcript = handshakeMessage(typeClientHello, ch.marshal())
+			peer.Reader.Reset(frame(recordHandshake, transcript))
+		}
+		var keys *schedule
+		defer func() {
+			if keys != nil {
+				keys.erase()
+			}
+		}()
+		// Read the endpoint's actual random from the observed Hello.
+		peer.respond = func(flight []byte) []byte {
+			messages, protected := splitFlight(t, flight)
+			if protected != nil && (server || len(messages) == 0 || messages[0] != typeClientKeyExchange) {
+				t.Fatal("premature ChangeCipherSpec")
+			}
+			if len(messages) < 4 {
+				t.Fatal("missing handshake flight")
+			}
+			transcript = append(transcript, messages...)
+			var err error
+			if messages[0] == typeClientHello {
+				ch, err = parseClientHello(messages[4:])
+				if err != nil {
+					t.Fatal(err)
+				}
+				sh, err = sc.negotiate(ch)
+				if err != nil {
+					t.Fatal(err)
+				}
+				sh.ext.etm = sh.ext.etm && !legacyMAC
+				sh.ext.ems = !noEMS
+				sh.random[0] = offset
+				reply := slices.Concat(handshakeMessage(typeServerHello, sh.marshal()), handshakeMessage(typeServerHelloDone, nil))
+				transcript = append(transcript, reply...)
+				return frame(recordHandshake, reply)
+			}
+			peer.respond = nil
+			var reply []byte
+			if server {
+				done := handshakeMessage(typeServerHelloDone, nil)
+				if messages[0] != typeServerHello || !bytes.HasSuffix(messages, done) {
+					t.Fatal("missing server hello or done")
+				}
+				sh, err = parseServerHello(messages[4 : len(messages)-len(done)])
+				if err != nil {
+					t.Fatal(err)
+				}
+				ck := handshakeMessage(typeClientKeyExchange, appendVector(nil, testID))
+				transcript = append(transcript, ck...)
+				reply = frame(recordHandshake, ck)
+			}
+			keys, err = derive(ch, sh, testKey, transcript)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tx, finished := keys.server, keys.serverFinished[:]
+			if server {
+				tx, finished = keys.client, keys.clientFinished[:]
+			} else {
+				verifyPeerFinished(t, keys.client, protected, keys.clientFinished[:])
+			}
+			return append(reply, finishedFlight(t, tx, finished, fragment, mutation, offset)...)
+		}
+
+		cfg := cc
+		if server {
+			cfg = sc
+		}
+		c := newConn(peer, cfg, server)
+		defer func() { _ = c.Close() }()
+		err := c.HandshakeContext(t.Context())
+		st := c.ConnectionState()
+		if (err == nil) != (mutation == 0) || st.HandshakeComplete != (err == nil) {
+			t.Fatalf("mutation %d: state %+v, error %v", mutation, st, err)
+		}
+		if err != nil {
+			if c.cfg != nil || c.in.keys != nil || c.out.keys != nil {
+				t.Fatal("failed handshake retained keys")
+			}
+			return
+		}
+		if server {
+			messages, protected := splitFlight(t, peer.out.Bytes())
+			if len(messages) != 0 {
+				t.Fatal("unexpected plaintext before server Finished")
+			}
+			verifyPeerFinished(t, keys.server, protected, keys.serverFinished[:])
+		}
+		if st.CipherSuite != s.id || st.ExtendedMasterSecret == noEMS || st.EncryptThenMAC != (s.cbc() && !legacyMAC) || server && st.KeyIndex != 1 {
+			t.Fatalf("wrong negotiation: %+v", st)
+		}
+		buf := make([]byte, len(testID))
+		if n, err := c.Read(buf); err != nil || n != len(buf) || !bytes.Equal(buf, testID) {
+			t.Fatalf("first application record: %d bytes, %v", n, err)
+		}
+	})
+}
+
+// Mutate the Finished before protection, the CCS, the final protected
+// record, or its framing. Mutation zero leaves a complete valid flight.
+func finishedFlight(t *testing.T, tx *traffic, finished []byte, fragment, mutation, offset byte) []byte {
+	t.Helper()
+	ccs := byte(1)
+	switch mutation {
+	case 1:
+		finished[int(offset)%len(finished)] ^= 1
+	case 2:
+		ccs = 0
+	}
+	reply := frame(recordCCS, []byte{ccs})
+	for len(finished) > 0 {
+		n := min(len(finished), max(1, int(fragment)))
+		body, err := tx.seal(recordHandshake, finished[:n])
+		if err != nil {
+			t.Fatal(err)
+		}
+		reply = append(reply, frame(recordHandshake, body)...)
+		finished = finished[n:]
+	}
+	switch mutation {
+	case 3:
+		reply[len(reply)-1] ^= 1
+	case 4:
+		return reply[:len(reply)-1]
+	}
+	body, err := tx.seal(recordApplication, testID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(reply, frame(recordApplication, body)...)
 }

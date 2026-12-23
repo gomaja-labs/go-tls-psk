@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"net"
 	"slices"
 )
 
@@ -15,11 +16,16 @@ const (
 	headerSize             = 5
 )
 
+// While awaiting Finished, allow up to 32 coalesced alerts per record
+// (historical RFC 5246 §§6.2.1, 7.2). This is a local work limit.
+const maxFinishedAlert = 64
+
 // A direction switches keys only at ChangeCipherSpec. MFL applies as
 // soon as negotiated, RSL only to protected records (RFC 8449 §4).
 type direction struct {
 	keys     *traffic
 	mfl, rsl int
+	scratch  []byte
 }
 
 func (d *direction) limit(protected bool) int {
@@ -53,7 +59,9 @@ func (c *Conn) peek(n int) ([]byte, error) {
 	return p, err
 }
 
-func (c *Conn) readWire(keys *traffic, maxContent int) (byte, []byte, error) {
+// peekWire lends the buffered body until discardWire. During rotation
+// both candidates must finish authenticating it before the discard.
+func (c *Conn) peekWire(keys *traffic, maxContent int) (byte, []byte, error) {
 	header, err := c.peek(headerSize)
 	if err != nil {
 		return 0, nil, err
@@ -74,14 +82,17 @@ func (c *Conn) readWire(keys *traffic, maxContent int) (byte, []byte, error) {
 	limit := c.in.limit(keys != nil)
 	if keys != nil {
 		limit = keys.wireLimit(limit, c.in.rsl != 0)
+		if typ == recordAlert && maxContent < maxPlaintext {
+			limit = min(limit, keys.wireLimit(maxFinishedAlert, false))
+		}
 	}
 	if n > limit {
 		return 0, nil, recordOverflow
 	}
-	// Historical RFC 5246 §§6.2.3.2, 7.4.9. Bound Finished before
-	// buffering or authenticating it. Allow full CBC padding subject to
-	// the independent negotiated expansion limit above (RFC 8449 §4.1).
-	if keys != nil && maxContent < maxPlaintext && n > keys.wireLimit(maxContent, false) {
+	// Historical RFC 5246 §§6.2.1, 6.2.3.2, 7.4.9. Bound the Finished
+	// flight separately from alerts. Both allow full CBC padding
+	// subject to the negotiated expansion limit above (RFC 8449 §4.1).
+	if keys != nil && typ != recordAlert && maxContent < maxPlaintext && n > keys.wireLimit(maxContent, false) {
 		if c.server {
 			return 0, nil, decryptError
 		}
@@ -91,70 +102,124 @@ func (c *Conn) readWire(keys *traffic, maxContent int) (byte, []byte, error) {
 	if err != nil {
 		return 0, nil, err
 	}
-	body := slices.Clone(record[headerSize:])
-	if _, err = c.reader.Discard(len(record)); err != nil {
-		return 0, nil, err
-	}
-	return typ, body, nil
+	return typ, record[headerSize:len(record):len(record)], nil
 }
 
+func (c *Conn) discardWire(wire []byte) {
+	clear(wire)
+	// Discard of bytes already returned by Peek cannot fail.
+	_, _ = c.reader.Discard(headerSize + len(wire))
+}
+
+// readRecord returns an owned slice. Read can instead reuse its private
+// storage once all pending plaintext has been delivered.
 func (c *Conn) readRecord(maxContent int) (byte, []byte, error) {
-	typ, p, err := c.readWire(c.in.keys, maxContent)
-	if err != nil {
-		return 0, nil, err
-	}
-	if c.in.keys != nil {
-		p, err = c.in.keys.open(typ, p)
+	return c.readRecordInto(nil, maxContent)
+}
+
+func (c *Conn) readRecordInto(dst []byte, maxContent int) (byte, []byte, error) {
+	for {
+		typ, p, err := c.readContent(dst, maxContent)
 		if err != nil {
 			return 0, nil, err
 		}
-		if len(p) > c.in.limit(true) {
+		if typ == recordAlert {
+			err = c.consumeAlerts(p)
 			clear(p)
-			return 0, nil, recordOverflow
+			if err != nil {
+				return 0, nil, err
+			}
+			continue
 		}
-		// Historical RFC 5246 §6.2.1 permits empty application fragments.
-		if len(p) == 0 && typ != recordApplication {
-			return 0, nil, unexpectedMessage
+		if err = c.finishAlerts(); err != nil {
+			clear(p)
+			return 0, nil, err
 		}
+		return typ, p, nil
 	}
-	if typ == recordAlert {
-		return 0, nil, peerAlert(p)
+}
+
+func (c *Conn) readContent(dst []byte, maxContent int) (byte, []byte, error) {
+	typ, wire, err := c.peekWire(c.in.keys, maxContent)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer c.discardWire(wire)
+	if c.in.keys == nil {
+		return typ, append(dst[:0], wire...), nil
+	}
+	p, err := c.in.keys.openInto(dst, typ, wire)
+	if err != nil {
+		return 0, nil, err
+	}
+	// CBC padding can hide excess content within the wire limit.
+	if len(p) > c.in.limit(true) || (typ == recordAlert && maxContent < maxPlaintext && len(p) > maxFinishedAlert) {
+		clear(p)
+		return 0, nil, recordOverflow
+	}
+	// Historical RFC 5246 §6.2.1 permits empty application fragments.
+	if len(p) == 0 && typ != recordApplication {
+		return 0, nil, unexpectedMessage
 	}
 	return typ, p, nil
 }
 
 func (c *Conn) writeRecord(typ byte, p []byte) error {
+	_, err := c.writeFragment(typ, p)
+	return err
+}
+
+// A transport may report an error together with the last byte of a
+// complete record. Only complete records contribute to the plaintext count.
+func (c *Conn) writeFragment(typ byte, p []byte) (int, error) {
+	size := len(p)
 	if len(p) == 0 || len(p) > c.out.limit(c.out.keys != nil) {
-		return internalError
+		return 0, internalError
 	}
+	// Leave room for the header so the protected payload stays in place.
+	limit := size
+	if c.out.keys != nil {
+		limit = c.out.keys.wireLimit(size, true)
+	}
+	record := slices.Grow(c.out.scratch[:0], headerSize+limit)
 	if c.out.keys != nil {
 		var err error
-		p, err = c.out.keys.seal(typ, p)
+		p, err = c.out.keys.sealInto(record[headerSize:headerSize], typ, p)
 		if err != nil {
-			return err
+			return 0, err
 		}
+		record = record[:headerSize+len(p)]
+	} else {
+		record = append(record[:headerSize], p...)
 	}
-	record := make([]byte, headerSize+len(p))
+	c.out.scratch = record[:0]
 	record[0] = typ
 	binary.BigEndian.PutUint16(record[1:], VersionTLS12)
 	binary.BigEndian.PutUint16(record[3:], uint16(len(p)))
-	copy(record[headerSize:], p)
 	n, err := c.raw.Write(record)
-	if err == nil && n != len(record) {
-		return io.ErrShortWrite
+	clear(record)
+	if n == len(record) {
+		return size, err
 	}
-	return err
+	if err == nil {
+		err = io.ErrShortWrite
+	}
+	return 0, err
 }
 
 func (c *Conn) writeFragments(typ byte, p []byte) (int, error) {
 	written := 0
 	limit := c.out.limit(c.out.keys != nil)
 	for len(p) > 0 {
+		if typ == recordApplication && c.peerClosed.Load() {
+			return written, net.ErrClosed
+		}
 		n := min(len(p), limit)
-		if err := c.writeRecord(typ, p[:n]); err != nil {
+		count, err := c.writeFragment(typ, p[:n])
+		written += count
+		if err != nil {
 			return written, err
 		}
-		written += n
 		p = p[n:]
 	}
 	return written, nil

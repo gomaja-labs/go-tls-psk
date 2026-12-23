@@ -92,6 +92,8 @@ func TestClientRejectsInvalidFlights(t *testing.T) {
 		want AlertError
 	}{
 		{"certificate", handshakeMessage(11, nil), 10},
+		{"non-empty-hello-request", handshakeMessage(typeHelloRequest, []byte{1}), 50},
+		{"hello-request-limit", bytes.Repeat(handshakeMessage(typeHelloRequest, nil), 17), 10},
 		{"omitted-renegotiation-info", handshakeMessage(2, bareServer()), 40},
 		{"non-empty-done", slices.Concat(sh, handshakeMessage(14, []byte{0})), 50},
 		{"bad-hint", slices.Concat(sh, handshakeMessage(12, []byte{0, 0, 1}), done), 50},
@@ -242,7 +244,7 @@ func TestRotationAuthenticationWork(t *testing.T) {
 				}
 				stream := script(frame(22, body))
 				h := handshaker{c: Server(stream, serverConfig(testKey, oldKey))}
-				got, err := h.verifyClients(choices)
+				got, err := h.verifyClients(choices, len(choices))
 				for _, k := range choices {
 					k.erase()
 				}
@@ -352,6 +354,12 @@ func TestClientFinishedValidation(t *testing.T) {
 		{"extra", append([]byte{20, 0, 0, 12}, make([]byte, 13)...), unexpectedMessage},
 		{"verify-data", append([]byte{20, 0, 0, 12}, make([]byte, 12)...), decryptError},
 		{"split", nil, nil},
+		{"hello-request", nil, nil},
+		{"coalesced", nil, nil},
+		{"split-coalesced", nil, nil},
+		{"request-limit", nil, nil},
+		{"request-overflow", bytes.Repeat(handshakeMessage(typeHelloRequest, nil), 17), unexpectedMessage},
+		{"request-extra", slices.Concat(handshakeMessage(typeHelloRequest, nil), handshakeMessage(typeFinished, make([]byte, 12)), []byte{0}), unexpectedMessage},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s, c := pipePair(t, serverConfig(testKey), clientConfig(testKey))
@@ -371,10 +379,26 @@ func TestClientFinishedValidation(t *testing.T) {
 				t.Fatal(err)
 			}
 			s.setLimits(h.ch, h.sh)
+			// Inject requests directly on the wire. Finished will only verify
+			// if the client excluded every request from its transcript.
+			request := handshakeMessage(typeHelloRequest, nil)
+			if tc.name == "hello-request" {
+				for _, part := range [][]byte{request[:1], request[1:]} {
+					if err = s.writeRecord(recordHandshake, part); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
 			if err = h.send(2, h.sh.marshal()); err != nil {
 				t.Fatal(err)
 			}
-			if err = h.send(14, nil); err != nil {
+			if tc.name == "hello-request" {
+				done := handshakeMessage(typeServerHelloDone, nil)
+				h.transcript = append(h.transcript, done...)
+				if err = s.writeRecord(recordHandshake, slices.Concat(request, done, request)); err != nil {
+					t.Fatal(err)
+				}
+			} else if err = h.send(14, nil); err != nil {
 				t.Fatal(err)
 			}
 			if _, _, err = h.next(16); err != nil {
@@ -392,20 +416,40 @@ func TestClientFinishedValidation(t *testing.T) {
 			if err = h.fill(16); err != nil {
 				t.Fatal(err)
 			}
+			if tc.name == "hello-request" {
+				if err = s.writeRecord(recordHandshake, request); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err = s.writeRecord(20, []byte{1}); err != nil {
 				t.Fatal(err)
 			}
 			s.out.keys = k.server
-			if tc.msg == nil {
-				for _, v := range k.serverFinished {
-					if err = s.writeRecord(22, []byte{v}); err != nil {
-						t.Fatal(err)
-					}
+			finished := k.serverFinished[:]
+			var parts [][]byte
+			switch tc.name {
+			case "coalesced":
+				parts = [][]byte{slices.Concat(request, finished)}
+			case "split-coalesced":
+				parts = [][]byte{request[:2], slices.Concat(request[2:], request, finished[:13]), finished[13:]}
+			case "request-limit":
+				parts = [][]byte{slices.Concat(bytes.Repeat(request, 16), finished)}
+			case "hello-request", "split":
+				if tc.name == "hello-request" {
+					parts = append(parts, request)
 				}
-			} else {
-				if err = s.writeRecord(22, tc.msg); err != nil {
+				for i := range finished {
+					parts = append(parts, finished[i:i+1])
+				}
+			default:
+				parts = [][]byte{tc.msg}
+			}
+			for _, part := range parts {
+				if err = s.writeRecord(recordHandshake, part); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if tc.want != nil {
 				if err = s.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 					t.Fatal(err)
 				}
@@ -422,17 +466,28 @@ func TestClientFinishedValidation(t *testing.T) {
 
 func TestFinishedWireBounds(t *testing.T) {
 	for _, tc := range []struct {
+		typ             byte
 		id              uint16
 		rsl, mfl, limit int
 	}{
-		{0xa8, 0, 0, 40}, {0xae, 0, 512, 320}, {0xaf, 0, 0, 336},
-		{0xaf, 64, 0, 144}, {0xaf, 512, 0, 336}, {0xb0, 0, 0, 48},
+		{recordHandshake, 0xa8, 0, 0, 40},
+		{recordHandshake, 0xae, 0, 512, 320},
+		{recordHandshake, 0xaf, 0, 0, 336},
+		{recordHandshake, 0xaf, 64, 0, 144},
+		{recordHandshake, 0xaf, 512, 0, 336},
+		{recordHandshake, 0xb0, 0, 0, 48},
+		{recordAlert, 0xa8, 0, 0, 88},
+		{recordAlert, 0xae, 0, 512, 368},
+		{recordAlert, 0xaf, 0, 0, 384},
+		{recordAlert, 0xaf, 64, 0, 144},
+		{recordAlert, 0xaf, 512, 0, 384},
+		{recordAlert, 0xb0, 0, 0, 96},
 	} {
-		t.Run(fmt.Sprintf("%04x/rsl%d/mfl%d", tc.id, tc.rsl, tc.mfl), func(t *testing.T) {
+		t.Run(fmt.Sprintf("type%d/%04x/rsl%d/mfl%d", tc.typ, tc.id, tc.rsl, tc.mfl), func(t *testing.T) {
 			// A header alone must suffice for rejection. The exact limit
 			// must still reach the body read, including maximal CBC padding.
 			for _, extra := range []int{0, 1, 16} {
-				wire := append16([]byte{22, 3, 3}, uint16(tc.limit+extra))
+				wire := append16([]byte{tc.typ, 3, 3}, uint16(tc.limit+extra))
 				if extra == 16 {
 					// Include a whole extra block to exercise the hash counter.
 					wire = append(wire, make([]byte, tc.limit+extra)...)
@@ -447,15 +502,17 @@ func TestFinishedWireBounds(t *testing.T) {
 				sc := Server(script(wire), nil)
 				sc.in.rsl, sc.in.mfl = tc.rsl, tc.mfl
 				h := handshaker{c: sc}
-				_, err := h.verifyClients(choices)
+				_, err := h.verifyClients(choices, len(choices))
 				cc := Client(script(wire), nil)
 				cc.in = direction{keys: testTraffic(t, s, false), rsl: tc.rsl, mfl: tc.mfl}
-				client := handshaker{c: cc}
+				// Once the request allowance is exhausted, both directions
+				// have the same strict 16-byte Finished budget.
+				client := handshaker{c: cc, helloRequests: maxHelloRequests}
 				clientErr := client.fill(finishedSize)
 				wantServer, wantClient := error(decryptError), error(unexpectedMessage)
 				if extra == 0 {
 					wantServer, wantClient = io.ErrUnexpectedEOF, io.ErrUnexpectedEOF
-				} else if tc.rsl == 64 {
+				} else if tc.rsl == 64 || tc.typ == recordAlert {
 					wantServer, wantClient = recordOverflow, recordOverflow
 				}
 				if !errors.Is(err, wantServer) || !errors.Is(clientErr, wantClient) || work != (hashWork{}) {
@@ -463,6 +520,43 @@ func TestFinishedWireBounds(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestFinishedAlertContent(t *testing.T) {
+	// CBC padding gives both lengths the same wire size. A fatal alert
+	// at the start must only be processed for an in-budget record.
+	s := suiteByID(0xaf)
+	for _, n := range []int{64, 65} {
+		payload := bytes.Repeat([]byte{2, byte(handshakeFailure)}, 33)[:n]
+		wire, err := testTraffic(t, s, false).seal(recordAlert, payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		input := frame(recordAlert, wire)
+		server := handshaker{c: Server(script(input), nil)}
+		var choices [2]*schedule
+		for i := range choices {
+			choices[i] = &schedule{client: testTraffic(t, s, false)}
+		}
+		_, serverErr := server.verifyClients(choices, len(choices))
+		client := handshaker{c: Client(script(input), nil)}
+		client.c.in.keys = testTraffic(t, s, false)
+		clientErr := client.fill(finishedSize)
+		want := handshakeFailure
+		if n > 64 {
+			want = recordOverflow
+		}
+		if !errors.Is(serverErr, want) || !errors.Is(clientErr, want) {
+			t.Fatalf("%d bytes: server %v client %v, want %v", n, serverErr, clientErr, want)
+		}
+		// After Finished, only the negotiated record limit applies.
+		c := Client(script(input), nil)
+		c.state.Store(&ConnectionState{HandshakeComplete: true})
+		c.in.keys = testTraffic(t, s, false)
+		if _, err := c.Read(make([]byte, 1)); !errors.Is(err, handshakeFailure) {
+			t.Fatalf("%d bytes after Finished: %v", n, err)
+		}
 	}
 }
 
@@ -482,5 +576,123 @@ func TestLegacyServerAlert(t *testing.T) {
 	c.negotiated = true
 	if _, _, err := c.readRecord(maxPlaintext); !errors.Is(err, protocolVersion) {
 		t.Fatalf("post-negotiation: %v", err)
+	}
+}
+
+func TestServerProtectedAlerts(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		parts [][]byte
+		want  error
+	}{
+		{"fatal", [][]byte{{2, 40}}, handshakeFailure},
+		{"split fatal", [][]byte{{1, 90, 2}, {40}}, handshakeFailure},
+		{"split close", [][]byte{{1}, {0}}, io.ErrUnexpectedEOF},
+		{"warning then finished", [][]byte{bytes.Repeat([]byte{1, 100}, 16)}, nil},
+		{"duplicate keys", [][]byte{bytes.Repeat([]byte{1, 90}, 16)}, nil},
+		{"interrupted warning", [][]byte{{1}}, unexpectedMessage},
+		{"warning limit", [][]byte{bytes.Repeat([]byte{1, 100}, 17)}, unexpectedMessage},
+		{"wrong key", [][]byte{{2, 40}}, decryptError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ch := clientConfig(testKey).offer()
+			hello := handshakeMessage(typeClientHello, ch.marshal())
+			peer := &flightPeer{scriptedConn: script(frame(recordHandshake, hello))}
+			peer.respond = func(flight []byte) []byte {
+				peer.respond = nil
+				messages, protected := splitFlight(t, flight)
+				if protected != nil || len(messages) < 8 || messages[0] != typeServerHello || !bytes.HasSuffix(messages, handshakeMessage(typeServerHelloDone, nil)) {
+					t.Fatal("invalid server hello flight")
+				}
+				sh, err := parseServerHello(messages[4 : len(messages)-4])
+				if err != nil {
+					t.Fatal(err)
+				}
+				ck := handshakeMessage(typeClientKeyExchange, appendVector(nil, testID))
+				k, err := derive(ch, sh, testKey, slices.Concat(hello, messages, ck))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer k.erase()
+				reply := slices.Concat(frame(recordHandshake, ck), frame(recordCCS, []byte{1}))
+				seal := func(typ byte, p []byte) {
+					wire, err := k.client.seal(typ, p)
+					if err != nil {
+						t.Fatal(err)
+					}
+					reply = append(reply, frame(typ, wire)...)
+				}
+				for _, part := range tc.parts {
+					seal(recordAlert, part)
+				}
+				if tc.want == nil || tc.name == "interrupted warning" {
+					seal(recordHandshake, k.clientFinished[:])
+				}
+				return reply
+			}
+			cfg := serverConfig(oldKey, testKey)
+			wantIndex := 1
+			switch tc.name {
+			case "wrong key":
+				cfg = serverConfig(oldKey)
+			case "duplicate keys":
+				cfg = serverConfig(testKey, testKey)
+				wantIndex = 0
+			}
+			s := Server(peer, cfg)
+			defer func() { _ = s.Close() }()
+			err := s.Handshake()
+			if !errors.Is(err, tc.want) || s.ConnectionState().HandshakeComplete != (tc.want == nil) {
+				t.Fatalf("handshake: %v, want %v", err, tc.want)
+			}
+			switch {
+			case err == nil:
+				if s.ConnectionState().KeyIndex != wantIndex || s.in.keys.seq != 2 {
+					t.Fatal("wrong rotation slot or sequence")
+				}
+			case errors.Is(err, handshakeFailure):
+				if errors.Unwrap(err) == nil || peer.out.Len() != 0 {
+					t.Fatal("lost remote fatal alert or sent a reply")
+				}
+			case errors.Is(err, io.ErrUnexpectedEOF):
+				if !bytes.Equal(peer.out.Bytes(), frame(recordAlert, []byte{1, 0})) {
+					t.Fatal("missing or duplicate reciprocal close")
+				}
+			default:
+				var alert AlertError
+				if !errors.As(err, &alert) {
+					t.Fatal(err)
+				}
+				checkFatal(t, peer.out.Bytes(), nil, alert)
+			}
+		})
+	}
+}
+
+func TestClientFinishedWireBudget(t *testing.T) {
+	// GCM adds 24 bytes. No body is available, so only an in-budget
+	// header should cause a body read and an unexpected EOF.
+	for _, tc := range []struct {
+		requests int
+		prefix   []byte
+		limit    int
+	}{
+		{0, nil, 80},
+		{15, []byte{typeHelloRequest, 0}, 18},
+		{0, []byte{typeFinished}, 15},
+	} {
+		for _, extra := range []int{0, 1} {
+			header := append16([]byte{recordHandshake, 3, 3}, uint16(24+tc.limit+extra))
+			c := Client(script(header), nil)
+			c.in.keys = testTraffic(t, suiteByID(0xa8), false)
+			h := handshaker{c: c, helloRequests: tc.requests, buffered: tc.prefix}
+			want := io.ErrUnexpectedEOF
+			if extra != 0 {
+				want = unexpectedMessage
+			}
+			if err := h.fill(len(tc.prefix) + 1); !errors.Is(err, want) {
+				t.Fatalf("prefix %x, requests %d, extra %d: %v, want %v", tc.prefix, tc.requests, extra, err, want)
+			}
+		}
 	}
 }

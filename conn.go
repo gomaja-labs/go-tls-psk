@@ -4,8 +4,9 @@ import (
 	"bufio"
 	"context"
 	"errors"
-	"io"
+	"fmt"
 	"net"
+	"os"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -19,22 +20,28 @@ type Conn struct {
 	server bool
 	reader *bufio.Reader
 
-	hsMu       sync.Mutex
-	cfg        *Config
-	done       chan struct{}
-	cancel     context.CancelFunc
-	hsErr      error
-	negotiated bool
-	state      atomic.Pointer[ConnectionState]
-	closed     atomic.Bool
-	closeOnce  sync.Once
-	closeErr   error
+	hsMu          sync.Mutex
+	cfg           *Config
+	done          chan struct{}
+	cancel        context.CancelCauseFunc
+	readDeadline  time.Time
+	writeDeadline time.Time
+	hsTimer       *time.Timer
+	hsErr         error
+	negotiated    bool
+	state         atomic.Pointer[ConnectionState]
+	closed        atomic.Bool
+	closeOnce     sync.Once
+	closeErr      error
 
 	readMu       sync.Mutex
 	in           direction
 	pending      []byte
 	readErr      error
 	emptyRecords int
+	alertLevel   byte
+	warnings     int
+	peerClosed   atomic.Bool
 
 	writeMu     sync.Mutex
 	out         direction
@@ -69,9 +76,17 @@ func (c *Conn) ConnectionState() ConnectionState {
 // Handshake runs HandshakeContext with a background context.
 func (c *Conn) Handshake() error { return c.HandshakeContext(context.Background()) }
 
+// Keep the transport timer distinguishable from a caller's cancellation
+// cause, while preserving errors.Is(context.Cause(ctx), os.ErrDeadlineExceeded).
+var errTransportDeadline = fmt.Errorf("tlspsk: transport deadline: %w", os.ErrDeadlineExceeded)
+
 // HandshakeContext performs at most one handshake. Canceling the initiating
 // context interrupts transport I/O and closes the connection. A concurrent
 // waiter can abandon its own wait without canceling the initiating caller.
+// Either transport deadline can interrupt the handshake, including LookupPSK.
+// The lookup context's Deadline reports the initiating context's deadline.
+// A transport deadline can change during lookup. Its expiry closes Done
+// with a context.Cause that matches os.ErrDeadlineExceeded via errors.Is.
 func (c *Conn) HandshakeContext(ctx context.Context) error {
 	if c.closed.Load() {
 		return net.ErrClosed
@@ -95,7 +110,8 @@ func (c *Conn) HandshakeContext(ctx context.Context) error {
 		}
 	}
 	c.done = make(chan struct{})
-	ctx, c.cancel = context.WithCancel(ctx)
+	ctx, c.cancel = context.WithCancelCause(ctx)
+	c.armHandshakeDeadline()
 	c.hsMu.Unlock()
 
 	interrupted := make(chan struct{})
@@ -116,11 +132,20 @@ func (c *Conn) HandshakeContext(ctx context.Context) error {
 	}
 	if !stop() {
 		<-interrupted
-		err = ctx.Err()
 	}
 	c.hsMu.Lock()
 	defer c.hsMu.Unlock()
-	c.cancel()
+	if c.hsTimer != nil {
+		c.hsTimer.Stop()
+		c.hsTimer = nil
+	}
+	if ctx.Err() != nil {
+		err = ctx.Err()
+		if errors.Is(context.Cause(ctx), errTransportDeadline) {
+			err = os.ErrDeadlineExceeded
+		}
+	}
+	c.cancel(nil)
 	c.cancel = nil
 	c.cfg = nil
 	if c.closed.Load() {
@@ -181,7 +206,7 @@ func (c *Conn) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 	for len(c.pending) == 0 {
-		typ, data, err := c.readRecord(maxPlaintext)
+		typ, data, err := c.readRecordInto(c.in.scratch, maxPlaintext)
 		if c.closed.Load() {
 			clear(data)
 			return 0, net.ErrClosed
@@ -208,11 +233,10 @@ func (c *Conn) Read(p []byte) (int, error) {
 				return 0, err
 			}
 			c.readErr = err
-			if !errors.Is(err, io.EOF) {
-				c.abortRead(err)
-			}
+			c.abortRead(err)
 			return 0, err
 		}
+		c.in.scratch = data[:0]
 		c.pending = data
 	}
 	n := copy(p, c.pending)
@@ -224,15 +248,26 @@ func (c *Conn) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// RFC 9846 §6.1 describes the immediate response required before TLS 1.3.
+// Interrupt a blocked writer before taking its lock. A potentially partial
+// record makes appending any alert unsafe.
 func (c *Conn) abortRead(err error) {
-	// A blocked writer must be interrupted before waiting for its lock.
+	closing := c.peerClosed.Load()
 	if !c.writeMu.TryLock() {
 		_ = c.closeTransport()
 		c.writeMu.Lock()
 	} else if c.writeErr == nil && !c.writeClosed {
-		c.sendFatal(err)
+		if closing {
+			c.finalCloseNotify()
+		} else {
+			c.sendFatal(err)
+		}
 	}
-	c.writeErr = err
+	if closing {
+		c.writeClosed = true
+	} else {
+		c.writeErr = err
+	}
 	_ = c.closeTransport()
 	c.erase()
 	c.writeMu.Unlock()
@@ -246,7 +281,7 @@ func (c *Conn) Write(p []byte) (int, error) {
 	}
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	if c.closed.Load() || c.writeClosed {
+	if c.closed.Load() || c.writeClosed || c.peerClosed.Load() {
 		return 0, net.ErrClosed
 	}
 	if c.writeErr != nil {
@@ -295,11 +330,16 @@ func (c *Conn) finalCloseNotify() {
 }
 
 func (c *Conn) erase() {
+	c.reader = nil
+	c.alertLevel, c.warnings, c.emptyRecords = 0, 0, 0
 	c.in.keys.erase()
 	c.out.keys.erase()
 	c.in.keys, c.out.keys = nil, nil
 	clear(c.pending)
 	c.pending = nil
+	clear(c.in.scratch[:cap(c.in.scratch)])
+	clear(c.out.scratch[:cap(c.out.scratch)])
+	c.in.scratch, c.out.scratch = nil, nil
 }
 
 // Close interrupts outstanding operations, attempts close_notify on an
@@ -310,7 +350,7 @@ func (c *Conn) Close() error {
 	}
 	c.hsMu.Lock()
 	if c.cancel != nil {
-		c.cancel()
+		c.cancel(nil)
 	}
 	done := c.done
 	if done == nil {
@@ -342,11 +382,75 @@ func (c *Conn) Close() error {
 	return err
 }
 
-func (c *Conn) LocalAddr() net.Addr                { return c.raw.LocalAddr() }
-func (c *Conn) RemoteAddr() net.Addr               { return c.raw.RemoteAddr() }
-func (c *Conn) SetDeadline(t time.Time) error      { return c.raw.SetDeadline(t) }
-func (c *Conn) SetReadDeadline(t time.Time) error  { return c.raw.SetReadDeadline(t) }
-func (c *Conn) SetWriteDeadline(t time.Time) error { return c.raw.SetWriteDeadline(t) }
+func (c *Conn) LocalAddr() net.Addr  { return c.raw.LocalAddr() }
+func (c *Conn) RemoteAddr() net.Addr { return c.raw.RemoteAddr() }
+
+func (c *Conn) SetDeadline(t time.Time) error {
+	c.hsMu.Lock()
+	defer c.hsMu.Unlock()
+	if err := c.raw.SetDeadline(t); err != nil {
+		return err
+	}
+	c.readDeadline, c.writeDeadline = t, t
+	c.armHandshakeDeadline()
+	return nil
+}
+
+func (c *Conn) SetReadDeadline(t time.Time) error {
+	c.hsMu.Lock()
+	defer c.hsMu.Unlock()
+	if err := c.raw.SetReadDeadline(t); err != nil {
+		return err
+	}
+	c.readDeadline = t
+	c.armHandshakeDeadline()
+	return nil
+}
+
+func (c *Conn) SetWriteDeadline(t time.Time) error {
+	c.hsMu.Lock()
+	defer c.hsMu.Unlock()
+	if err := c.raw.SetWriteDeadline(t); err != nil {
+		return err
+	}
+	c.writeDeadline = t
+	c.armHandshakeDeadline()
+	return nil
+}
+
+// The handshake needs both directions, even when initiated by Read or
+// Write. The transport alone cannot interrupt LookupPSK. Called with hsMu.
+func (c *Conn) armHandshakeDeadline() {
+	if c.cancel == nil {
+		return
+	}
+	if c.hsTimer != nil {
+		c.hsTimer.Stop()
+		c.hsTimer = nil
+	}
+	d := c.readDeadline
+	if d.IsZero() || (!c.writeDeadline.IsZero() && c.writeDeadline.Before(d)) {
+		d = c.writeDeadline
+	}
+	if d.IsZero() {
+		return
+	}
+	delay := time.Until(d)
+	if delay <= 0 {
+		c.cancel(errTransportDeadline)
+		return
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		c.hsMu.Lock()
+		defer c.hsMu.Unlock()
+		// Stop cannot retract a callback that was already started.
+		if c.hsTimer == timer {
+			c.cancel(errTransportDeadline)
+		}
+	})
+	c.hsTimer = timer
+}
 
 type listener struct {
 	net.Listener
