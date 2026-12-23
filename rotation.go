@@ -48,14 +48,11 @@ func (h *handshaker) acceptFinished(result PSKResult, lookupErr error) error {
 		choices[i] = k
 		defer k.erase()
 	}
-	match, err := h.verifyClients(choices)
+	match, err := h.verifyClients(choices, count)
 	if err != nil {
 		return err
 	}
 	subtle.WithDataIndependentTiming(func() {
-		for i := range match {
-			match[i] &= subtle.ConstantTimeLessOrEq(i+1, count)
-		}
 		h.index = subtle.ConstantTimeSelect(match[0], 0, 1)
 	})
 	if count == 0 && cfg.SendUnknownPSKIdentityAlert && lookupErr == nil && len(result.Keys) == 0 {
@@ -73,17 +70,34 @@ func (h *handshaker) acceptFinished(result PSKResult, lookupErr error) error {
 // verifyClients consumes each encrypted record once. An authenticated
 // partial Finished may require another record. Even a failed record open
 // reaches the fixed-size verify_data comparison for both candidates.
-func (h *handshaker) verifyClients(choices [2]*schedule) ([2]int, error) {
+func (h *handshaker) verifyClients(choices [2]*schedule, count int) ([2]int, error) {
 	var received [2][finishedSize]byte
 	defer clear(received[:])
 	var used [2]int
-	ok := [2]int{1, 1}
-	for range finishedSize {
-		typ, wire, err := h.c.readWire(choices[0].client, finishedSize)
+	var ok [2]int
+	for i := range ok {
+		ok[i] = subtle.ConstantTimeLessOrEq(i+1, count)
+	}
+	// Every handshake record must advance Finished. Between fragments,
+	// consumeAlerts bounds consecutive warnings and any partial alert.
+	for {
+		typ, wire, err := h.c.peekWire(choices[0].client, finishedSize)
 		if err != nil {
 			return ok, err
 		}
+		if typ == recordAlert {
+			err = h.openClientAlert(choices, &ok, wire)
+			h.c.discardWire(wire)
+			if err != nil {
+				return ok, err
+			}
+			if ok[0]|ok[1] == 0 {
+				break
+			}
+			continue
+		}
 		if typ != recordHandshake {
+			h.c.discardWire(wire)
 			return ok, unexpectedMessage
 		}
 		more := false
@@ -102,6 +116,12 @@ func (h *handshaker) verifyClients(choices [2]*schedule) ([2]int, error) {
 				more = true
 			}
 		}
+		h.c.discardWire(wire)
+		if ok[0]|ok[1] != 0 {
+			if err := h.c.finishAlerts(); err != nil {
+				return ok, err
+			}
+		}
 		if !more {
 			break
 		}
@@ -113,4 +133,33 @@ func (h *handshaker) verifyClients(choices [2]*schedule) ([2]int, error) {
 		}
 	})
 	return ok, nil
+}
+
+// Authenticate both slots before interpreting an alert (historical RFC
+// 5246 §§6.2.1, 7.2). Only a real slot that authenticated every preceding
+// fragment can supply bytes. Duplicate keys must count each warning once.
+func (h *handshaker) openClientAlert(choices [2]*schedule, ok *[2]int, wire []byte) error {
+	var payload []byte
+	for i, k := range choices {
+		p, err := k.client.open(recordAlert, wire)
+		if err != nil {
+			ok[i] = 0
+		}
+		if ok[i] == 1 && payload == nil {
+			payload = p
+		} else {
+			clear(p)
+		}
+	}
+	if ok[0]|ok[1] == 0 {
+		return nil // Both slots still reach the Finished comparison.
+	}
+	defer clear(payload)
+	if len(payload) > min(h.c.in.limit(true), maxFinishedAlert) {
+		return recordOverflow
+	}
+	if len(payload) == 0 {
+		return unexpectedMessage
+	}
+	return h.c.consumeAlerts(payload)
 }

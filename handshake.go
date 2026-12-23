@@ -14,6 +14,7 @@ import (
 // RFC 5246 §7.4 (see also Appendix A.4, verified Erratum 3122).
 // No Certificate, CertificateRequest or ticket messages are permitted.
 const (
+	typeHelloRequest      byte = 0
 	typeClientHello       byte = 1
 	typeServerHello       byte = 2
 	typeServerKeyExchange byte = 12
@@ -22,14 +23,17 @@ const (
 	typeFinished          byte = 20
 )
 
+const maxHelloRequests = 16
+
 type handshaker struct {
-	c          *Conn
-	transcript []byte
-	buffered   []byte
-	ch         clientHello
-	sh         serverHello
-	identity   []byte
-	index      int
+	c             *Conn
+	transcript    []byte
+	buffered      []byte
+	ch            clientHello
+	sh            serverHello
+	identity      []byte
+	index         int
+	helloRequests int
 }
 
 func (c *Conn) handshake(ctx context.Context) (ConnectionState, error) {
@@ -41,6 +45,11 @@ func (c *Conn) handshake(ctx context.Context) (ConnectionState, error) {
 		err = h.runClient()
 	}
 	if err != nil {
+		if c.peerClosed.Load() {
+			c.finalCloseNotify()
+		}
+		// Even a transport write can return EOF. Read must not report
+		// a clean end of stream before the handshake completes.
 		if errors.Is(err, io.EOF) {
 			err = io.ErrUnexpectedEOF
 		}
@@ -72,17 +81,21 @@ func (h *handshaker) send(typ byte, body []byte) error {
 // Headers may themselves span records. Preserve coalesced messages but
 // never carry unconsumed handshake bytes over a flight or cipher change.
 func (h *handshaker) fill(n int) error {
-	limit := maxHandshake
-	if h.c.in.keys != nil {
-		// The only protected handshake message is Finished.
-		limit = finishedSize
-	}
 	for len(h.buffered) < n {
+		limit := maxHandshake
+		if h.c.in.keys != nil {
+			// Historical RFC 5246 §§6.2.1, 7.4.1.1, 7.4.9. Budget only
+			// the remaining empty requests until Finished itself starts.
+			limit = finishedSize - len(h.buffered)
+			if !h.c.server && (len(h.buffered) == 0 || h.buffered[0] == typeHelloRequest) {
+				limit += 4 * (maxHelloRequests - h.helloRequests)
+			}
+		}
 		typ, p, err := h.c.readRecord(limit)
 		if err != nil {
 			return err
 		}
-		if typ != recordHandshake || (h.c.in.keys != nil && len(p) > finishedSize-len(h.buffered)) {
+		if typ != recordHandshake || len(p) > limit {
 			clear(p)
 			return unexpectedMessage
 		}
@@ -92,9 +105,36 @@ func (h *handshaker) fill(n int) error {
 	return nil
 }
 
+// Historical RFC 5246 §§7.4.1.1, 7.4.9. Only a negotiating client
+// ignores HelloRequest. Consume it before appending to the transcript.
+func (h *handshaker) skipHelloRequests() error {
+	for !h.c.server && len(h.buffered) != 0 && h.buffered[0] == typeHelloRequest {
+		if err := h.fill(4); err != nil {
+			return err
+		}
+		if h.buffered[1]|h.buffered[2]|h.buffered[3] != 0 {
+			return decodeError
+		}
+		h.helloRequests++
+		if h.helloRequests > maxHelloRequests {
+			return unexpectedMessage
+		}
+		h.buffered = h.buffered[4:]
+	}
+	return nil
+}
+
 func (h *handshaker) next(want ...byte) (byte, []byte, error) {
-	if err := h.fill(4); err != nil {
-		return 0, nil, err
+	for {
+		if err := h.fill(4); err != nil {
+			return 0, nil, err
+		}
+		if err := h.skipHelloRequests(); err != nil {
+			return 0, nil, err
+		}
+		if len(h.buffered) >= 4 {
+			break
+		}
 	}
 	typ := h.buffered[0]
 	if !slices.Contains(want, typ) {
@@ -114,17 +154,23 @@ func (h *handshaker) next(want ...byte) (byte, []byte, error) {
 }
 
 func (h *handshaker) readCCS() error {
-	if len(h.buffered) != 0 {
-		return unexpectedMessage
+	for len(h.buffered) == 0 {
+		typ, p, err := h.c.readRecord(maxPlaintext)
+		if err != nil {
+			return err
+		}
+		if typ == recordCCS && len(p) == 1 && p[0] == 1 {
+			return nil
+		}
+		if h.c.server || typ != recordHandshake {
+			return unexpectedMessage
+		}
+		h.buffered = append(h.buffered, p...)
+		if err := h.skipHelloRequests(); err != nil {
+			return err
+		}
 	}
-	typ, p, err := h.c.readRecord(maxPlaintext)
-	if err != nil {
-		return err
-	}
-	if typ != recordCCS || len(p) != 1 || p[0] != 1 {
-		return unexpectedMessage
-	}
-	return nil
+	return unexpectedMessage
 }
 
 func (h *handshaker) sendFinished(key **traffic, msg []byte) error {
@@ -188,6 +234,9 @@ func (h *handshaker) runClient() error {
 	if len(body) != 0 {
 		return decodeError
 	}
+	if err = h.skipHelloRequests(); err != nil {
+		return err
+	}
 	if len(h.buffered) != 0 {
 		return unexpectedMessage
 	}
@@ -215,6 +264,9 @@ func (h *handshaker) runClient() error {
 	}()
 	for len(h.buffered) < finishedSize {
 		if err = h.fill(len(h.buffered) + 1); err != nil {
+			return err
+		}
+		if err = h.skipHelloRequests(); err != nil {
 			return err
 		}
 		if err = checkFinishedHeader(h.buffered); err != nil {

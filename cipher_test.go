@@ -25,6 +25,11 @@ func testTraffic(tb testing.TB, s suite, etm bool) *traffic {
 	return k
 }
 
+// Synthetic peers retain individual records while composing a flight.
+func (t *traffic) seal(typ byte, p []byte) ([]byte, error) {
+	return t.sealInto(make([]byte, 0, t.wireLimit(len(p), true)), typ, p)
+}
+
 func TestPreliminarySecret(t *testing.T) {
 	got := preliminarySecret([]byte{0xab, 0xcd, 0xef})
 	want := []byte{0, 3, 0, 0, 0, 0, 3, 0xab, 0xcd, 0xef}

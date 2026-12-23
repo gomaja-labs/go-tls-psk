@@ -56,12 +56,46 @@ func (a AlertError) Error() string {
 	}
 }
 
-func peerAlert(p []byte) error {
-	if len(p) != 2 || (p[0] != 1 && p[0] != 2) {
-		return decodeError
+// TLS 1.2 alert framing (historical RFC 5246 §§6.2.1, 7.2). Retain only
+// an unmatched level across records and read timeouts. Stop at the first
+// terminal alert, even when the record contains more messages.
+// At most 16 recognized warnings may arrive consecutively. A decoded
+// non-alert record (even empty application data) resets the count.
+func (c *Conn) consumeAlerts(p []byte) error {
+	const maxWarnings = 16
+	for _, b := range p {
+		if c.alertLevel == 0 {
+			if b != 1 && b != 2 {
+				return decodeError
+			}
+			c.alertLevel = b
+			continue
+		}
+		level := c.alertLevel
+		c.alertLevel = 0
+		if level == 1 {
+			switch AlertError(b) {
+			case closeNotify:
+				c.peerClosed.Store(true)
+				return io.EOF
+			case 90, 100: // user_canceled, no_renegotiation
+				c.warnings++
+				if c.warnings > maxWarnings {
+					return unexpectedMessage
+				}
+				continue
+			}
+		}
+		return fmt.Errorf("remote error: %w", AlertError(b))
 	}
-	if p[0] == 1 && AlertError(p[1]) == closeNotify {
-		return io.EOF
+	return nil
+}
+
+// A non-alert record cannot interrupt a fragmented alert.
+func (c *Conn) finishAlerts() error {
+	if c.alertLevel != 0 {
+		return unexpectedMessage
 	}
-	return fmt.Errorf("remote error: %w", AlertError(p[1]))
+	c.warnings = 0
+	return nil
 }
