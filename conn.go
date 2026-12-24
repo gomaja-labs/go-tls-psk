@@ -59,7 +59,7 @@ func Server(conn net.Conn, cfg *Config) *Conn { return newConn(conn, cfg, true) 
 func Client(conn net.Conn, cfg *Config) *Conn { return newConn(conn, cfg, false) }
 
 func newConn(conn net.Conn, cfg *Config, server bool) *Conn {
-	return &Conn{raw: conn, server: server, cfg: cfg, reader: bufio.NewReaderSize(conn, headerSize+maxPlaintext+2048)}
+	return &Conn{raw: conn, server: server, cfg: cfg, reader: bufio.NewReaderSize(conn, headerSize+maxCiphertext)}
 }
 
 // ConnectionState returns a snapshot, including a private identity copy.
@@ -265,7 +265,7 @@ func (c *Conn) abortRead(err error) {
 	}
 	if closing {
 		c.writeClosed = true
-	} else {
+	} else if c.writeErr == nil {
 		c.writeErr = err
 	}
 	_ = c.closeTransport()
@@ -279,6 +279,12 @@ func (c *Conn) Write(p []byte) (int, error) {
 	if err := c.Handshake(); err != nil {
 		return 0, err
 	}
+	failed := false
+	defer func() {
+		if failed {
+			_ = c.shutdown() // Takes readMu, so writeMu must be free.
+		}
+	}()
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if c.closed.Load() || c.writeClosed || c.peerClosed.Load() {
@@ -293,13 +299,14 @@ func (c *Conn) Write(p []byte) (int, error) {
 			c.finalCloseNotify()
 		}
 		c.writeErr = err
-		_ = c.closeTransport()
+		failed = true
 	}
 	return n, err
 }
 
 // CloseWrite sends close_notify after a completed handshake. Reads remain
-// available. Use a write deadline to bound the exchange.
+// available, even if the alert cannot be sent. Use a write deadline to
+// bound the exchange.
 func (c *Conn) CloseWrite() error {
 	if c.closed.Load() {
 		return net.ErrClosed
@@ -321,6 +328,9 @@ func (c *Conn) closeWrite() error {
 	}
 	c.writeClosed = true
 	c.writeErr = c.writeRecord(recordAlert, []byte{1, byte(closeNotify)})
+	// Historical RFC 5246 §7.2.1 and RFC 9846 §6.1. No further
+	// messages can be sent, even while the read side remains open.
+	c.out.erase()
 	return c.writeErr
 }
 
@@ -329,17 +339,36 @@ func (c *Conn) finalCloseNotify() {
 	_ = c.closeWrite()
 }
 
+func (d *direction) erase() {
+	d.keys.erase()
+	d.keys = nil
+	clear(d.scratch[:cap(d.scratch)])
+	d.scratch = nil
+}
+
 func (c *Conn) erase() {
 	c.reader = nil
 	c.alertLevel, c.warnings, c.emptyRecords = 0, 0, 0
-	c.in.keys.erase()
-	c.out.keys.erase()
-	c.in.keys, c.out.keys = nil, nil
 	clear(c.pending)
 	c.pending = nil
-	clear(c.in.scratch[:cap(c.in.scratch)])
-	clear(c.out.scratch[:cap(c.out.scratch)])
-	c.in.scratch, c.out.scratch = nil, nil
+	c.in.erase()
+	c.out.erase()
+}
+
+// Close the stream before waiting for a blocked reader. Like abortRead,
+// take the read lock first. A failed record write is terminal even if
+// the caller never invokes Close (historical RFC 5246 §§6.1, 7.2.1).
+func (c *Conn) shutdown() error {
+	err := c.closeTransport()
+	c.readMu.Lock()
+	c.writeMu.Lock()
+	if c.readErr == nil {
+		c.readErr = net.ErrClosed
+	}
+	c.erase()
+	c.writeMu.Unlock()
+	c.readMu.Unlock()
+	return err
 }
 
 // Close interrupts outstanding operations, attempts close_notify on an
@@ -353,10 +382,11 @@ func (c *Conn) Close() error {
 		c.cancel(nil)
 	}
 	done := c.done
-	if done == nil {
-		c.cfg = nil
-	}
 	complete := c.state.Load() != nil
+	if done == nil && !complete {
+		c.cfg = nil
+		c.erase()
+	}
 	c.hsMu.Unlock()
 	if !complete {
 		err := c.closeTransport()
@@ -373,13 +403,7 @@ func (c *Conn) Close() error {
 		}
 		c.writeMu.Unlock()
 	}
-	err := c.closeTransport()
-	c.readMu.Lock()
-	c.writeMu.Lock()
-	c.erase()
-	c.writeMu.Unlock()
-	c.readMu.Unlock()
-	return err
+	return c.shutdown()
 }
 
 func (c *Conn) LocalAddr() net.Addr  { return c.raw.LocalAddr() }

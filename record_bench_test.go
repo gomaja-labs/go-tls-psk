@@ -3,11 +3,34 @@ package tlspsk
 import (
 	"bytes"
 	"fmt"
+	"net"
 	"testing"
 )
 
-// Measure one full-sized application write and read, including framing.
-// Feed the emitted record back to a reader with matching synthetic keys.
+// Measure both roles on a fresh stream, including key rotation on the server.
+// Close the pipe directly to keep the close_notify exchange out of the sample.
+func BenchmarkHandshake(b *testing.B) {
+	sc, cc := serverConfig(testKey, oldKey), clientConfig(testKey)
+	b.ReportAllocs()
+	for b.Loop() {
+		left, right := net.Pipe()
+		server, client := Server(left, sc), Client(right, cc)
+		done := make(chan error, 1)
+		go func() { done <- server.Handshake() }()
+		clientErr := client.Handshake()
+		serverErr := <-done
+		_ = left.Close()
+		_ = right.Close()
+		server.erase()
+		client.erase()
+		if clientErr != nil || serverErr != nil {
+			b.Fatalf("client %v, server %v", clientErr, serverErr)
+		}
+	}
+}
+
+// Measure a full-sized write and read on an established stream. The first
+// round trip grows both directional buffers and the synthetic transport.
 func BenchmarkRecordRoundTrip(b *testing.B) {
 	for _, s := range supported {
 		for _, etm := range []bool{false, true} {
@@ -23,17 +46,21 @@ func BenchmarkRecordRoundTrip(b *testing.B) {
 				defer c.erase()
 				src := bytes.Repeat([]byte{0xab}, maxPlaintext)
 				dst := make([]byte, len(src))
-				b.SetBytes(int64(len(src)))
-				b.ReportAllocs()
-				for b.Loop() {
+				roundTrip := func() {
 					raw.out.Reset()
-					if _, err := c.Write(src); err != nil {
-						b.Fatal(err)
+					if n, err := c.Write(src); err != nil || n != len(src) {
+						b.Fatalf("wrote %d bytes: %v", n, err)
 					}
 					raw.Reader.Reset(raw.out.Bytes())
 					if n, err := c.Read(dst); err != nil || n != len(src) {
 						b.Fatalf("read %d bytes: %v", n, err)
 					}
+				}
+				roundTrip()
+				b.SetBytes(int64(len(src)))
+				b.ReportAllocs()
+				for b.Loop() {
+					roundTrip()
 				}
 				if !bytes.Equal(src, dst) {
 					b.Fatal("record changed in transit")

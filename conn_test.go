@@ -3,6 +3,7 @@ package tlspsk
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
@@ -158,6 +159,30 @@ func TestSimultaneousReadWrite(t *testing.T) {
 		}
 		if got, want := tc.conn.out.keys.seq, uint64(1+(tc.n+tc.limit-1)/tc.limit); got != want {
 			t.Fatalf("sent %d records, want %d", got, want)
+		}
+	}
+}
+
+// GSMA SGP.02 v4.3 §§2.4.4.1.1–2.4.4.1.2. Supply the hexadecimal TLV
+// text exactly as provisioned. The TLS layer must preserve its bytes.
+func TestSCP81Identity(t *testing.T) {
+	const id = "800102811000000000000000000000000000000001" +
+		"4F10A0000000000000000000000000000001820101830141"
+	for _, suiteID := range []uint16{TLS_PSK_WITH_AES_128_GCM_SHA256, TLS_PSK_WITH_AES_128_CBC_SHA256} {
+		sc := &Config{LookupPSK: func(_ context.Context, identity []byte) (PSKResult, error) {
+			if string(identity) != id {
+				t.Errorf("unexpected PSK identity %q", identity)
+				return PSKResult{}, nil
+			}
+			return PSKResult{Keys: [][]byte{testKey}}, nil
+		}}
+		cc := &Config{Identity: []byte(id), PSK: testKey, CipherSuites: []uint16{suiteID}}
+		s, c := handshakePair(t, sc, cc)
+		for _, peer := range []*Conn{s, c} {
+			st := peer.ConnectionState()
+			if st.Version != VersionTLS12 || st.CipherSuite != suiteID || string(st.Identity) != id {
+				t.Fatalf("suite %04x: unexpected state %+v", suiteID, st)
+			}
 		}
 	}
 }
@@ -430,6 +455,150 @@ func TestTruncationAndWriteFailure(t *testing.T) {
 	}
 }
 
+func TestTerminalWriteCleanup(t *testing.T) {
+	raw := &failingWriter{script(nil), 1}
+	c := Client(raw, nil)
+	c.state.Store(&ConnectionState{HandshakeComplete: true})
+	c.in.keys = testTraffic(t, suiteByID(0xaf), true)
+	c.out.keys = testTraffic(t, suiteByID(0xaf), true)
+	inKey, outKey := c.in.keys.mac, c.out.keys.mac
+	sender := testTraffic(t, suiteByID(0xaf), true)
+	body, err := sender.seal(recordApplication, testID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw.Reader.Reset(frame(recordApplication, body))
+	if _, err = c.Read(make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	pending := c.pending
+	if _, err = c.Write(testID); err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.Write(testID)
+	if !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("write failure: %v", err)
+	}
+	if c.in.keys != nil || c.out.keys != nil || c.reader != nil || c.pending != nil ||
+		c.in.scratch != nil || c.out.scratch != nil {
+		t.Fatal("terminal write retained traffic state")
+	}
+	for _, buf := range [][]byte{pending, inKey, outKey} {
+		if len(buf) == 0 || !bytes.Equal(buf, make([]byte, len(buf))) {
+			t.Fatal("pending plaintext or MAC key not cleared")
+		}
+	}
+	if n, err := c.Read(make([]byte, 1)); n != 0 || !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("read after terminal write: %d, %v", n, err)
+	}
+}
+
+func TestCloseWriteReleasesWriter(t *testing.T) {
+	s := suiteByID(0xae)
+	sender := testTraffic(t, s, true)
+	wire, err := sender.seal(recordApplication, testID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := Client(script(frame(recordApplication, wire)), nil)
+	c.state.Store(&ConnectionState{HandshakeComplete: true})
+	c.in.keys, c.out.keys = testTraffic(t, s, true), testTraffic(t, s, true)
+	defer func() { _ = c.Close() }()
+	if err := c.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if c.out.keys != nil || c.out.scratch != nil {
+		t.Fatal("close_notify retained writer state")
+	}
+	buf := make([]byte, len(testID))
+	if _, err := io.ReadFull(c, buf); err != nil || !bytes.Equal(buf, testID) {
+		t.Fatalf("half-closed read %q, %v", buf, err)
+	}
+}
+
+func TestWriteDeadlineInterruptsBlockedRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, _ := handshakePair(t, serverConfig(testKey), clientConfig(testKey))
+		read, write := make(chan error, 1), make(chan error, 1)
+		go func() { _, err := s.Read(make([]byte, 1)); read <- err }()
+		go func() {
+			_, err := s.Write(testID)
+			write <- err
+		}()
+		synctest.Wait()
+		start := time.Now()
+		if err := s.SetWriteDeadline(start.Add(time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-write; !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("write: %v", err)
+		}
+		if err := <-read; err == nil || time.Since(start) != time.Millisecond {
+			t.Fatalf("blocked read after %v: %v", time.Since(start), err)
+		}
+		if s.in.keys != nil || s.out.keys != nil {
+			t.Fatal("terminal deadline retained traffic keys")
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+// Losing the alert must not lose data the peer already sent.
+func TestCloseWriteFailureKeepsReads(t *testing.T) {
+	s, c := handshakePair(t, serverConfig(testKey), clientConfig(testKey))
+	sent := make(chan error, 1)
+	go func() { _, err := c.Write(testID); sent <- err }()
+	if err := s.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CloseWrite(); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("close_notify: %v", err)
+	}
+	buf := make([]byte, len(testID))
+	if _, err := io.ReadFull(s, buf); err != nil || !bytes.Equal(buf, testID) {
+		t.Fatalf("read after failed close_notify: %q, %v", buf, err)
+	}
+	if err := <-sent; err != nil {
+		t.Fatal(err)
+	}
+}
+
+type panickingConn struct{ *scriptedConn }
+
+func (panickingConn) Write([]byte) (int, error) { panic("transport failure") }
+
+// An application may recover from a transport panic and then close.
+func TestCloseAfterTransportPanic(t *testing.T) {
+	for name, op := range map[string]func(*Conn){
+		"write":       func(c *Conn) { _, _ = c.Write(testID) },
+		"close write": func(c *Conn) { _ = c.CloseWrite() },
+	} {
+		c := Client(panickingConn{script(nil)}, nil)
+		c.state.Store(&ConnectionState{HandshakeComplete: true})
+		c.out.keys = testTraffic(t, supported[0], false)
+		func() {
+			defer func() { _ = recover() }()
+			op(c)
+		}()
+		if !c.writeMu.TryLock() {
+			t.Fatalf("%s: write lock leaked, Close would block forever", name)
+		}
+		c.writeMu.Unlock()
+	}
+}
+
+func TestReadFailurePreservesWriteError(t *testing.T) {
+	c := Client(script(nil), nil)
+	c.state.Store(&ConnectionState{HandshakeComplete: true})
+	c.writeErr = io.ErrClosedPipe
+	c.abortRead(unexpectedMessage)
+	if _, err := c.Write(testID); !errors.Is(err, io.ErrClosedPipe) {
+		t.Fatalf("write failure replaced by %v", err)
+	}
+}
+
 type signaledConn struct {
 	net.Conn
 	read, write chan struct{}
@@ -599,6 +768,8 @@ func TestEmptyControlRecords(t *testing.T) {
 
 func TestGCMWriteExhaustion(t *testing.T) {
 	s, c := handshakePair(t, serverConfig(testKey), clientConfig(testKey))
+	w := capture(t, s.raw)
+	s.raw = w
 	s.out.keys.seq, c.in.keys.seq = 1<<24-1, 1<<24-1
 	done := make(chan error, 1)
 	go func() {
@@ -615,8 +786,15 @@ func TestGCMWriteExhaustion(t *testing.T) {
 	if err = <-done; !errors.Is(err, internalError) {
 		t.Fatalf("exhausted write: %v", err)
 	}
-	if s.out.keys.seq != 1<<24+1 {
-		t.Fatal("expected exactly one final alert beyond the GCM limit")
+	var types []byte
+	records(t, w.outgoing.Bytes(), func(typ byte, body []byte) {
+		if len(body) < 8 || binary.BigEndian.Uint64(body) != uint64(gcmWriteLimit-1+len(types)) {
+			t.Fatal("wrong explicit nonce at the GCM limit")
+		}
+		types = append(types, typ)
+	})
+	if !bytes.Equal(types, []byte{recordApplication, recordAlert}) || s.out.keys != nil {
+		t.Fatal("expected one final alert and release of the GCM key")
 	}
 	if err = s.Close(); err != nil {
 		t.Fatal(err)

@@ -73,8 +73,12 @@ type extensions struct {
 	etm, ems, secure bool
 }
 
+// Encoded MFL, RSL, EtM, EMS and renegotiation_info, including headers.
+const extensionCapacity = 5 + 6 + 4 + 4 + 5
+
 func (e extensions) marshal(b []byte) []byte {
-	var v []byte
+	var storage [extensionCapacity]byte
+	v := storage[:0]
 	if e.mfl != 0 {
 		v = appendExtension(v, extMFL, []byte{fragmentCode(e.mfl)})
 	}
@@ -109,7 +113,8 @@ type serverHello struct {
 }
 
 func (h *clientHello) marshal() []byte {
-	b := append(append16(nil, VersionTLS12), h.random[:]...)
+	b := make([]byte, 0, 39+2*len(h.suites)+2+extensionCapacity)
+	b = append(append16(b, VersionTLS12), h.random[:]...)
 	b = append(b, 0) // Empty session ID, no resumption.
 	b = append16(b, uint16(2*len(h.suites)))
 	for _, id := range h.suites {
@@ -120,7 +125,8 @@ func (h *clientHello) marshal() []byte {
 }
 
 func (h *serverHello) marshal() []byte {
-	b := append(append16(nil, VersionTLS12), h.random[:]...)
+	b := make([]byte, 0, 38+2+extensionCapacity)
+	b = append(append16(b, VersionTLS12), h.random[:]...)
 	b = append16(append(b, 0), h.suite)
 	return h.ext.marshal(append(b, 0))
 }
@@ -136,9 +142,9 @@ func parseClientHello(b []byte) (clientHello, error) {
 	if r.failed || len(sid) > 32 || len(ids) == 0 || len(ids)%2 != 0 {
 		return h, decodeError
 	}
-	for len(ids) > 0 {
-		id := binary.BigEndian.Uint16(ids)
-		h.suites = append(h.suites, id)
+	h.suites = make([]uint16, len(ids)/2)
+	for i := range h.suites {
+		h.suites[i] = binary.BigEndian.Uint16(ids)
 		ids = ids[2:]
 	}
 	e, err := parseExtensions(&r, false, legacy)
