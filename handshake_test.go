@@ -34,6 +34,8 @@ func frame(typ byte, p []byte) []byte {
 	return append([]byte{typ, 3, 3, byte(len(p) >> 8), byte(len(p))}, p...)
 }
 
+func handshakeMessage(typ byte, body []byte) []byte { return appendHandshake(nil, typ, body) }
+
 func exchange(typ byte, body []byte) []byte { return frame(22, handshakeMessage(typ, body)) }
 
 func TestServerRejectsInvalidFlights(t *testing.T) {

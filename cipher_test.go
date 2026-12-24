@@ -114,7 +114,9 @@ func TestRecordProtection(t *testing.T) {
 				}
 				mac := recv.mac
 				recv.erase()
-				if !bytes.Equal(mac, make([]byte, len(mac))) || recv.block != nil || recv.aead != nil || recv.salt != [4]byte{} {
+				if !bytes.Equal(mac, make([]byte, len(mac))) || recv.block != nil || recv.aead != nil ||
+					recv.nonce != [12]byte{} || recv.auth != nil || recv.enc != nil || recv.dec != nil ||
+					recv.sum != [48]byte{} {
 					t.Fatal("traffic key retained")
 				}
 			})
@@ -203,9 +205,11 @@ func TestCBCConstantWork(t *testing.T) {
 					b[len(b)-1] ^= 1
 				}
 				var work hashWork
-				k.suite.hash = func() hash.Hash { return &countingHash{s.hash(), &work} }
-				n, ok := k.checkCBC(23, b)
-				k.suite.hash = s.hash
+				counted := s
+				counted.hash = func() hash.Hash { return &countingHash{s.hash(), &work} }
+				reader := testTraffic(t, counted, false)
+				n, ok := reader.checkCBC(23, b)
+				reader.erase()
 				if (ok == 1) != (fault == 0) || (ok == 1 && n != len(p)) {
 					t.Fatalf("pad %d fault %d: n=%d ok=%d", pad, fault, n, ok)
 				}
@@ -294,12 +298,64 @@ func TestGCMLimits(t *testing.T) {
 	}
 	// A peer may still send application data above our local write limit.
 	var nonce [12]byte
-	copy(nonce[:], recv.salt[:])
+	copy(nonce[:4], recv.nonce[:4])
 	binary.BigEndian.PutUint64(nonce[4:], recv.seq)
 	aad := recv.header(recordApplication, len(testID))
-	body = recv.aead.Seal(nonce[4:], nonce[:], testID, aad[:])
+	body = recv.aead.Seal(nonce[4:], nonce[:], testID, aad)
 	got, err = recv.open(recordApplication, body)
 	if err != nil || !bytes.Equal(got, testID) {
 		t.Fatalf("peer data %x: %v", got, err)
+	}
+}
+
+// Historical RFC 5246 §6.1 uses all 64 bits for TLS. Cross the 48-bit
+// boundary with CBC, which has no local GCM sender cap.
+func TestTLSSequenceWidth(t *testing.T) {
+	s := suiteByID(TLS_PSK_WITH_AES_128_CBC_SHA256)
+	send, recv := testTraffic(t, s, true), testTraffic(t, s, true)
+	defer send.erase()
+	defer recv.erase()
+	send.seq, recv.seq = 1<<48-1, 1<<48-1
+	for _, seq := range []uint64{1<<48 - 1, 1 << 48} {
+		if got := binary.BigEndian.Uint64(send.header(recordApplication, len(testID))); got != seq {
+			t.Fatalf("sequence in MAC header %d, want %d", got, seq)
+		}
+		wire, err := send.seal(recordApplication, testID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p, err := recv.open(recordApplication, wire)
+		if err != nil || !bytes.Equal(p, testID) || recv.seq != seq+1 {
+			t.Fatalf("sequence %d: read %q, next %d, err %v", seq, p, recv.seq, err)
+		}
+	}
+}
+
+func TestLargestCiphertext(t *testing.T) {
+	// Historical RFC 5246 §§6.2.1, 6.2.3 and 6.2.3.2. The largest
+	// possible record must fit in one Peek, including its header.
+	if maxCiphertext > 1<<14+2048 {
+		t.Fatal("profile exceeds the TLS 1.2 record limit")
+	}
+	for _, s := range supported {
+		k := testTraffic(t, s, false)
+		if limit := k.wireLimit(1<<14, false); limit > maxCiphertext {
+			t.Fatalf("suite %04x requires %d bytes", s.id, limit)
+		}
+	}
+	s := suiteByID(TLS_PSK_WITH_AES_256_CBC_SHA384)
+	p := bytes.Repeat([]byte{0x69}, 1<<14)
+	for _, etm := range []bool{false, true} {
+		wire := paddedRecord(testTraffic(t, s, etm), p, 256, false)
+		if len(wire) != maxCiphertext {
+			t.Fatalf("largest fragment %d, buffer %d", len(wire), maxCiphertext)
+		}
+		c := Client(script(frame(recordApplication, wire)), nil)
+		c.in.keys = testTraffic(t, s, etm)
+		typ, got, err := c.readRecord(maxPlaintext)
+		if err != nil || typ != recordApplication || !bytes.Equal(got, p) {
+			t.Fatalf("EtM %t: type %d, length %d, err %v", etm, typ, len(got), err)
+		}
+		c.erase()
 	}
 }

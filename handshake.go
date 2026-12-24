@@ -63,18 +63,22 @@ func (c *Conn) handshake(ctx context.Context) (ConnectionState, error) {
 	}, nil
 }
 
-func handshakeMessage(typ byte, p []byte) []byte {
+func appendHandshake(dst []byte, typ byte, p []byte) []byte {
 	n := len(p)
-	return append([]byte{typ, byte(n >> 16), byte(n >> 8), byte(n)}, p...)
+	dst = slices.Grow(dst, 4+n)
+	dst = append(dst, typ, byte(n>>16), byte(n>>8), byte(n))
+	return append(dst, p...)
 }
 
 func (h *handshaker) send(typ byte, body []byte) error {
-	msg := handshakeMessage(typ, body)
-	if len(msg) > maxHandshake {
+	if len(body) > maxHandshake-4 {
 		return internalError
 	}
-	h.transcript = append(h.transcript, msg...)
-	_, err := h.c.writeFragments(recordHandshake, msg)
+	// Historical RFC 5246 §7.4.9. The transcript includes the handshake
+	// header, so its new tail is exactly the message to fragment.
+	start := len(h.transcript)
+	h.transcript = appendHandshake(h.transcript, typ, body)
+	_, err := h.c.writeFragments(recordHandshake, h.transcript[start:])
 	return err
 }
 
@@ -99,8 +103,14 @@ func (h *handshaker) fill(n int) error {
 			clear(p)
 			return unexpectedMessage
 		}
-		h.buffered = append(h.buffered, p...)
-		clear(p)
+		if len(h.buffered) == 0 && h.c.in.keys == nil {
+			// readRecord returns owned bytes. Keep the first plaintext
+			// fragment directly, even when it contains several messages.
+			h.buffered = p
+		} else {
+			h.buffered = append(h.buffered, p...)
+			clear(p)
+		}
 	}
 	return nil
 }

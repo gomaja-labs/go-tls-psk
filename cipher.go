@@ -13,14 +13,39 @@ import (
 	"slices"
 )
 
+// A traffic key belongs to a single direction or handshake candidate.
+// The record operations below are serialized by that owner. No scratch
+// slice may escape to the caller or be shared with another key.
 type traffic struct {
 	suite suite
 	seq   uint64
 	mac   []byte
-	salt  [4]byte
 	block cipher.Block
 	aead  cipher.AEAD
 	etm   bool
+
+	nonce    [12]byte // Four fixed salt bytes followed by the explicit nonce.
+	aad      [13]byte
+	auth     hash.Hash
+	sum      [sha512.Size384]byte
+	enc, dec resettableCBC
+}
+
+// SetIV is optional on cipher.BlockMode. Keep the standard library's
+// optimized CBC implementation and build a fresh mode if it lacks SetIV.
+type resettableCBC interface {
+	cipher.BlockMode
+	SetIV([]byte)
+}
+
+func (t *traffic) mode(cache *resettableCBC, newMode func(cipher.Block, []byte) cipher.BlockMode, iv []byte) cipher.BlockMode {
+	if m := *cache; m != nil {
+		m.SetIV(iv)
+		return m
+	}
+	m := newMode(t.block, iv)
+	*cache, _ = m.(resettableCBC)
+	return m
 }
 
 func (t *traffic) erase() {
@@ -33,6 +58,11 @@ func (t *traffic) erase() {
 // RFC 9325 §4.4 limits encryption under a GCM key. Reserve one
 // additional sequence for close_notify, still below 2^24.5 records.
 const gcmWriteLimit = 1 << 24
+
+// With null compression the largest supported record is AES-CBC with
+// an explicit IV, SHA-384 MAC and 255 padding bytes plus their length.
+// Historical RFC 5246 §§6.2.3, 6.2.3.2 and RFC 5487 §3.1.
+const maxCiphertext = maxPlaintext + aes.BlockSize + sha512.Size384 + 256
 
 // RFC 6066 §4 bounds expansion before decryption. For a reduced RSL,
 // RFC 8449 §4.1 also caps CBC padding at the size of a minimally padded
@@ -51,21 +81,29 @@ func (t *traffic) wireLimit(limit int, rsl bool) int {
 	return aes.BlockSize + t.suite.macLen + (limit+padding)/aes.BlockSize*aes.BlockSize
 }
 
-func (t *traffic) header(typ byte, n int) [13]byte {
-	var h [13]byte
-	binary.BigEndian.PutUint64(h[:], t.seq)
+func (t *traffic) header(typ byte, n int) []byte {
+	h := t.aad[:]
+	binary.BigEndian.PutUint64(h, t.seq)
 	h[8] = typ
 	binary.BigEndian.PutUint16(h[9:], VersionTLS12)
 	binary.BigEndian.PutUint16(h[11:], uint16(n))
 	return h
 }
 
+func (t *traffic) recordMAC() hash.Hash {
+	if t.auth == nil {
+		t.auth = hmac.New(t.suite.hash, t.mac)
+	}
+	return t.auth
+}
+
+// The result is borrowed until the next MAC on this direction.
 func (t *traffic) tag(typ byte, p []byte) []byte {
-	h := hmac.New(t.suite.hash, t.mac)
-	header := t.header(typ, len(p))
-	h.Write(header[:])
+	h := t.recordMAC()
+	defer h.Reset()
+	h.Write(t.header(typ, len(p)))
 	h.Write(p)
-	return h.Sum(nil)
+	return h.Sum(t.sum[:0])
 }
 
 // dst has room for wireLimit(len(p), true) bytes after the record header.
@@ -83,12 +121,9 @@ func (t *traffic) sealInto(dst []byte, typ byte, p []byte) ([]byte, error) {
 	case t.suite.gcm():
 		// RFC 5288 §§3, 6.1 and verified Erratum 4694. Each sender has a
 		// separate salt, key and monotonically increasing explicit nonce.
-		var nonce [12]byte
-		copy(nonce[:], t.salt[:])
-		binary.BigEndian.PutUint64(nonce[4:], t.seq)
-		header := t.header(typ, len(p))
-		out = append(out, nonce[4:]...)
-		out = t.aead.Seal(out, nonce[:], p, header[:])
+		binary.BigEndian.PutUint64(t.nonce[4:], t.seq)
+		out = append(out, t.nonce[4:]...)
+		out = t.aead.Seal(out, t.nonce[:], p, t.header(typ, len(p)))
 	case t.suite.cbc():
 		out = t.sealCBC(out, typ, p)
 	default:
@@ -110,7 +145,7 @@ func (t *traffic) sealCBC(out []byte, typ byte, p []byte) []byte {
 		out = append(out, byte(n-1))
 	}
 	body := out[aes.BlockSize:]
-	cipher.NewCBCEncrypter(t.block, out[:aes.BlockSize]).CryptBlocks(body, body)
+	t.mode(&t.enc, cipher.NewCBCEncrypter, out[:aes.BlockSize]).CryptBlocks(body, body)
 	if t.etm {
 		// RFC 7366 §3, verified Erratum 4212. Authenticate the explicit
 		// IV and ciphertext, excluding the external MAC from the length.
@@ -140,11 +175,8 @@ func (t *traffic) openInto(dst []byte, typ byte, wire []byte) ([]byte, error) {
 		if n < 0 {
 			return nil, badRecordMAC
 		}
-		var nonce [12]byte
-		copy(nonce[:], t.salt[:])
-		copy(nonce[4:], wire[:8])
-		header := t.header(typ, n)
-		p, err = t.aead.Open(dst[:0], nonce[:], wire[8:], header[:])
+		copy(t.nonce[4:], wire[:8])
+		p, err = t.aead.Open(dst[:0], t.nonce[:], wire[8:], t.header(typ, n))
 	case t.suite.cbc():
 		p, err = t.openCBC(dst, typ, wire)
 	default:
@@ -176,7 +208,7 @@ func (t *traffic) openCBC(dst []byte, typ byte, wire []byte) ([]byte, error) {
 	}
 	size := len(wire) - aes.BlockSize
 	data := slices.Grow(dst[:0], size)[:size]
-	cipher.NewCBCDecrypter(t.block, wire[:aes.BlockSize]).CryptBlocks(data, wire[aes.BlockSize:])
+	t.mode(&t.dec, cipher.NewCBCDecrypter, wire[:aes.BlockSize]).CryptBlocks(data, wire[aes.BlockSize:])
 	var n, ok int
 	subtle.WithDataIndependentTiming(func() { n, ok = t.checkCBC(typ, data) })
 	if ok != 1 {
@@ -196,12 +228,12 @@ func (t *traffic) checkCBC(typ byte, data []byte) (length, valid int) {
 	var mac hash.Hash
 	size := 0
 	if !t.etm {
-		mac = hmac.New(t.suite.hash, t.mac)
+		mac = t.recordMAC()
+		defer mac.Reset()
+		defer clear(t.sum[:])
 		size = mac.Size()
 	}
 	header := t.header(typ, 0)
-	var scratch [sha512.Size384]byte
-	defer clear(scratch[:])
 	last := data[len(data)-1]
 	suffixOK := 1
 	for pad := 1; pad <= min(256, len(data)-size); pad++ {
@@ -212,9 +244,9 @@ func (t *traffic) checkCBC(typ byte, data []byte) (length, valid int) {
 		if mac != nil {
 			binary.BigEndian.PutUint16(header[11:], uint16(n))
 			mac.Reset()
-			mac.Write(header[:])
+			mac.Write(header)
 			mac.Write(data[:n])
-			tag := mac.Sum(scratch[:0])
+			tag := mac.Sum(t.sum[:0])
 			match &= subtle.ConstantTimeCompare(tag, data[n:end])
 		}
 		length = subtle.ConstantTimeSelect(match, n, length)

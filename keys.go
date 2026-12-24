@@ -144,7 +144,7 @@ func newTraffic(s suite, etm bool, mac, key, salt []byte) (*traffic, error) {
 				t.erase()
 				return nil, err
 			}
-			copy(t.salt[:], salt)
+			copy(t.nonce[:4], salt)
 		} else {
 			t.block = block
 		}

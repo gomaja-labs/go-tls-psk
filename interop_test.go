@@ -346,6 +346,8 @@ func (pc peerCase) goServer(t *testing.T, gnu bool) {
 	if _, err = c.Write(out); err != nil {
 		t.Fatal(err)
 	}
+	checkWire(t, w.incoming.Bytes(), c.in.keys, c.in.limit(true), len(in), false)
+	checkWire(t, w.outgoing.Bytes(), c.out.keys, c.out.limit(true), len(out), true)
 	if err = c.CloseWrite(); err != nil {
 		t.Fatal(err)
 	}
@@ -356,8 +358,6 @@ func (pc peerCase) goServer(t *testing.T, gnu bool) {
 	if !bytes.Equal(peer.stdout.Bytes(), out) {
 		t.Fatalf("external client received %d bytes, want %d", peer.stdout.Len(), len(out))
 	}
-	checkWire(t, w.incoming.Bytes(), c.in.keys, c.in.limit(true), len(in), false)
-	checkWire(t, w.outgoing.Bytes(), c.out.keys, c.out.limit(true), len(out), true)
 	_ = c.Close()
 }
 
@@ -661,6 +661,8 @@ func TestInteropBadRecord(t *testing.T) {
 					checkState(t, c, pc, 0, false)
 					keys := *c.out.keys
 					keys.mac = bytes.Clone(keys.mac)
+					// The independent reader must not share mutable record state.
+					keys.auth, keys.enc, keys.dec = nil, nil, nil
 					defer keys.erase()
 					if _, err = peer.input.Write([]byte("test record\n")); err != nil {
 						t.Fatal(err)
